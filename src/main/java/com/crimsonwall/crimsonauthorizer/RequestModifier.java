@@ -17,17 +17,21 @@
  */
 package com.crimsonwall.crimsonauthorizer;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.parosproxy.paros.network.HttpHeaderField;
 import org.parosproxy.paros.network.HttpMessage;
 
 /** Creates modified copies of HTTP messages with substituted credentials and applied rules. */
@@ -44,7 +48,8 @@ public class RequestModifier {
      * Creates an unauthenticated version of the message by removing authentication-related headers.
      *
      * @param original The original authenticated message.
-     * @param headersToStrip Additional exact header names to remove on top of the defaults.
+     * @param headersToStrip Header names to remove. If null, defaults are used. If an empty list
+     *     is given, no headers are stripped.
      * @param headerRegexToStrip Regex patterns — any header whose name matches is removed.
      * @param maxMessageSize Maximum message size in bytes (0 for no limit).
      * @return A cloned message with auth headers removed, or null if message is too large.
@@ -62,17 +67,9 @@ public class RequestModifier {
             }
 
             HttpMessage clone = cloneMessage(original);
-            // Always strip the default auth headers (Cookie, Authorization, etc.) for
-            // unauthenticated tests, then add any custom headers on top.
-            List<String> combined = new ArrayList<>(DEFAULT_AUTH_HEADERS);
-            if (headersToStrip != null) {
-                for (String h : headersToStrip) {
-                    if (!combined.contains(h)) {
-                        combined.add(h);
-                    }
-                }
-            }
-            stripAuthHeaders(clone, combined, headerRegexToStrip);
+            List<String> toStrip =
+                    headersToStrip != null ? new ArrayList<>(headersToStrip) : new ArrayList<>(DEFAULT_AUTH_HEADERS);
+            stripAuthHeaders(clone, toStrip, headerRegexToStrip);
             return clone;
         } catch (Exception e) {
             LOGGER.error("Failed to create unauthenticated request", e);
@@ -95,19 +92,18 @@ public class RequestModifier {
      * Creates a user-specific version of the message by applying match/replace rules then injecting
      * the user's credential headers.
      *
-     * <p>Headers are only injected if they already exist in the original request. This prevents
-     * unintended credential leakage to servers that are not in scope. If any of the user's
-     * configured headers are not present in the original request, this method returns null and the
-     * user should be excluded from testing that specific request.
+     * <p>Headers are only injected if they already exist in the original request. The method returns
+     * null when none of them exists, or when the user is bound to another host.
      *
      * @param original The original authenticated message.
      * @param credentials The user's authentication credentials.
      * @param matchReplaceRules Optional match/replace rules to apply before credential injection.
-     * @param headersToStrip Exact header names to remove before injecting credentials.
+     * @param headersToStrip Header names to remove before injecting credentials. Null uses defaults;
+     *     an empty list strips nothing.
      * @param headerRegexToStrip Regex patterns — any header whose name matches is removed.
      * @param maxMessageSize Maximum message size in bytes (0 for no limit).
-     * @return A cloned message with modified content and injected credentials, or null if any of the
-     *     user's headers are not present in the original request or if message is too large.
+     * @return A cloned message with injected credentials, or null if the request has none of the
+     *     user's headers, the host is not allowed, or the message is too large.
      */
     public static HttpMessage createUserRequest(
             HttpMessage original,
@@ -116,6 +112,24 @@ public class RequestModifier {
             List<String> headersToStrip,
             List<String> headerRegexToStrip,
             int maxMessageSize) {
+        return createUserRequest(
+                original,
+                credentials,
+                matchReplaceRules,
+                headersToStrip,
+                headerRegexToStrip,
+                maxMessageSize,
+                null);
+    }
+
+    public static HttpMessage createUserRequest(
+            HttpMessage original,
+            AuthCredentials credentials,
+            List<MatchReplaceRule> matchReplaceRules,
+            List<String> headersToStrip,
+            List<String> headerRegexToStrip,
+            int maxMessageSize,
+            Map<String, String> tokenReplacements) {
 
         try {
             if (maxMessageSize > 0) {
@@ -129,29 +143,45 @@ public class RequestModifier {
 
             HttpMessage clone = cloneMessage(original);
 
-            stripAuthHeaders(clone, headersToStrip, headerRegexToStrip);
+            List<String> toStrip =
+                    headersToStrip != null ? new ArrayList<>(headersToStrip) : new ArrayList<>(DEFAULT_AUTH_HEADERS);
+            stripAuthHeaders(clone, toStrip, headerRegexToStrip);
 
             if (matchReplaceRules != null) {
                 applyMatchReplaceRules(clone, matchReplaceRules);
             }
 
-            // Check if all user headers exist in the original request before injecting.
-            // This prevents sending credentials to servers that didn't receive them originally.
-            for (AuthCredentials.HeaderEntry header : credentials.getHeaders()) {
-                String headerName = header.getName();
-                if (original.getRequestHeader().getHeader(headerName) == null) {
-                    LOGGER.debug(
-                            "Skipping user '{}': header '{}' not found in original request for {}",
-                            credentials.getUserName(),
-                            headerName,
-                            original.getRequestHeader().getURI());
-                    return null;
-                }
+            // Never send credentials to a host that they are not bound to.
+            String host = original.getRequestHeader().getURI().getHost();
+            if (!credentials.getAllowedHosts().isEmpty()
+                    && (host == null
+                            || !credentials.getAllowedHosts()
+                                    .contains(host.toLowerCase(Locale.ROOT)))) {
+                LOGGER.debug("Skipping user '{}': not bound to host {}",
+                        credentials.getUserName(), host);
+                return null;
             }
 
-            // All headers present - inject them
+            // Inject only headers that the original request has. A new header could leak a
+            // credential to a server that never received it.
+            boolean injected = false;
             for (AuthCredentials.HeaderEntry header : credentials.getHeaders()) {
-                clone.getRequestHeader().setHeader(header.getName(), header.getValue());
+                String headerName = header.getName();
+                if (headerName != null
+                        && !headerName.trim().isEmpty()
+                        && original.getRequestHeader().getHeader(headerName) != null) {
+                    clone.getRequestHeader().setHeader(headerName, header.getValue());
+                    injected = true;
+                }
+            }
+            if (!injected && !credentials.getHeaders().isEmpty()) {
+                LOGGER.debug("Skipping user '{}': no credential header in original request for {}",
+                        credentials.getUserName(), original.getRequestHeader().getURI());
+                return null;
+            }
+
+            if (tokenReplacements != null && !tokenReplacements.isEmpty()) {
+                DynamicTokenHelper.applyTokenReplacements(clone, original, tokenReplacements);
             }
 
             return clone;
@@ -168,7 +198,8 @@ public class RequestModifier {
             List<MatchReplaceRule> matchReplaceRules,
             List<String> headersToStrip,
             int maxMessageSize) {
-        return createUserRequest(original, credentials, matchReplaceRules, headersToStrip, null, maxMessageSize);
+        return createUserRequest(
+                original, credentials, matchReplaceRules, headersToStrip, null, maxMessageSize);
     }
 
     /** Creates a user request using the default set of auth headers to strip. */
@@ -177,110 +208,96 @@ public class RequestModifier {
             AuthCredentials credentials,
             List<MatchReplaceRule> matchReplaceRules,
             int maxMessageSize) {
-        return createUserRequest(original, credentials, matchReplaceRules, DEFAULT_AUTH_HEADERS, null, maxMessageSize);
+        return createUserRequest(
+                original,
+                credentials,
+                matchReplaceRules,
+                DEFAULT_AUTH_HEADERS,
+                null,
+                maxMessageSize);
     }
 
     /** Deep-clones an HttpMessage so modifications don't affect the original. */
     public static HttpMessage cloneMessage(HttpMessage original) throws Exception {
-        HttpMessage clone = new HttpMessage(original.getRequestHeader().getURI());
-        clone.getRequestHeader().setMethod(original.getRequestHeader().getMethod());
-        clone.getRequestHeader().setVersion(original.getRequestHeader().getVersion());
-
-        // Copy all headers using setHeader to replace defaults (including User-Agent)
-        String headersStr = original.getRequestHeader().getHeadersAsString();
-        String[] headerLines = headersStr.split("\r\n");
-        for (String line : headerLines) {
-            int colonIdx = line.indexOf(':');
-            if (colonIdx > 0) {
-                String name = line.substring(0, colonIdx).trim();
-                String value = line.substring(colonIdx + 1).trim();
-                // Use setHeader instead of addHeader to replace defaults
-                clone.getRequestHeader().setHeader(name, value);
-            }
+        if (original == null) {
+            throw new IllegalArgumentException("original message is null");
         }
-
-        // Copy body
-        byte[] body = original.getRequestBody().getBytes();
-        if (body != null && body.length > 0) {
-            clone.getRequestBody().setBody(body);
-            clone.getRequestHeader().setContentLength(body.length);
-        }
-
+        HttpMessage clone = original.cloneRequest();
+        clone.setUserObject(null);
         return clone;
     }
 
-    private static final java.util.Map<String, Pattern> regexCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Map<String, Pattern> regexCache = new ConcurrentHashMap<>();
 
     /**
      * Removes the specified headers from the message, by exact name and/or regex pattern.
-     *
-     * <p>Header names are matched case-insensitively. Removal is performed using the header's
-     * actual stored name (not the canonical form from the strip list) so that the call to
-     * {@code setHeader(name, null)} always finds an exact match — avoiding any case-sensitivity
-     * issue in ZAP's internal header lookup.
      */
     private static void stripAuthHeaders(
             HttpMessage msg, List<String> headersToStrip, List<String> headerRegexToStrip) {
 
-        List<String> exact =
-                (headersToStrip != null && !headersToStrip.isEmpty())
-                        ? headersToStrip
-                        : DEFAULT_AUTH_HEADERS;
+        List<String> exact = headersToStrip != null ? headersToStrip : DEFAULT_AUTH_HEADERS;
 
-        // Build a lowercase set for O(1) case-insensitive lookup
         Set<String> stripLower = new HashSet<>();
         for (String h : exact) {
-            stripLower.add(h.toLowerCase(Locale.ROOT));
-        }
-
-        // Read actual header names as stored, then remove using those exact names.
-        // This guarantees setHeader(name, null) finds the entry even if the browser
-        // sent the header in a different case than our strip-list (e.g. "authorization"
-        // vs "Authorization").
-        String headersStr = msg.getRequestHeader().getHeadersAsString();
-        for (String line : headersStr.split("\r\n")) {
-            int colonIdx = line.indexOf(':');
-            if (colonIdx > 0) {
-                String name = line.substring(0, colonIdx).trim();
-                if (stripLower.contains(name.toLowerCase(Locale.ROOT))) {
-                    msg.getRequestHeader().setHeader(name, null);
-                }
+            if (h != null && !h.trim().isEmpty()) {
+                stripLower.add(h.trim().toLowerCase(Locale.ROOT));
             }
         }
 
+        // Read actual header names and remove them using the exact stored name.
+        List<String> namesToRemove = new ArrayList<>();
+        for (HttpHeaderField header : msg.getRequestHeader().getHeaders()) {
+            String name = header.getName();
+            if (name != null && stripLower.contains(name.toLowerCase(Locale.ROOT))) {
+                namesToRemove.add(name);
+            }
+        }
+        for (String name : namesToRemove) {
+            msg.getRequestHeader().setHeader(name, null);
+        }
+
         if (headerRegexToStrip != null && !headerRegexToStrip.isEmpty()) {
-            // Re-read after exact-name removals above
-            headersStr = msg.getRequestHeader().getHeadersAsString();
-            for (String line : headersStr.split("\r\n")) {
-                int colonIdx = line.indexOf(':');
-                if (colonIdx > 0) {
-                    String name = line.substring(0, colonIdx).trim();
-                    for (String regex : headerRegexToStrip) {
-                        Pattern p = getCachedPattern(regex);
-                        if (p != null && p.matcher(name).matches()) {
-                            msg.getRequestHeader().setHeader(name, null);
-                            break;
-                        }
+            namesToRemove.clear();
+            for (HttpHeaderField header : msg.getRequestHeader().getHeaders()) {
+                String name = header.getName();
+                if (name == null) {
+                    continue;
+                }
+                for (String regex : headerRegexToStrip) {
+                    if (regex == null || regex.trim().isEmpty()) {
+                        continue;
+                    }
+                    Pattern p = getCachedPattern(regex.trim());
+                    if (p != null && p.matcher(name).matches()) {
+                        namesToRemove.add(name);
+                        break;
                     }
                 }
+            }
+            for (String name : namesToRemove) {
+                msg.getRequestHeader().setHeader(name, null);
             }
         }
     }
 
     private static Pattern getCachedPattern(String regex) {
-        return regexCache.computeIfAbsent(regex, key -> {
-            try {
-                return Pattern.compile(key, Pattern.CASE_INSENSITIVE);
-            } catch (PatternSyntaxException e) {
-                return null;
-            }
-        });
+        Pattern cached = regexCache.get(regex);
+        if (cached != null) {
+            return cached;
+        }
+        try {
+            Pattern compiled = Pattern.compile(regex, Pattern.CASE_INSENSITIVE);
+            regexCache.put(regex, compiled);
+            return compiled;
+        } catch (PatternSyntaxException e) {
+            return null;
+        }
     }
 
     /** Applies match/replace rules to the message. */
     private static void applyMatchReplaceRules(HttpMessage msg, List<MatchReplaceRule> rules) {
         for (MatchReplaceRule rule : rules) {
-            if (!rule.isEnabled()) {
+            if (rule == null || !rule.isEnabled()) {
                 continue;
             }
             applySingleRule(msg, rule);
@@ -288,82 +305,103 @@ public class RequestModifier {
     }
 
     private static void applySingleRule(HttpMessage msg, MatchReplaceRule rule) {
-        switch (rule.getTarget()) {
-            case HEADERS_SIMPLE:
-                {
-                    String headers = msg.getRequestHeader().getHeadersAsString();
-                    if (headers.contains(rule.getMatchPattern())) {
-                        String newHeaders = headers.replace(rule.getMatchPattern(), rule.getReplacePattern());
-                        rebuildHeaders(msg, newHeaders);
-                    }
-                    break;
-                }
-            case HEADERS_REGEX:
-                {
-                    java.util.regex.Pattern p = rule.getCompiledRegex();
-                    if (p != null) {
+        try {
+            switch (rule.getTarget()) {
+                case HEADERS_SIMPLE:
+                    {
                         String headers = msg.getRequestHeader().getHeadersAsString();
-                        Matcher m = p.matcher(headers);
-                        if (m.find()) {
-                            String newHeaders = m.replaceAll(rule.getReplacePattern());
+                        if (headers.contains(rule.getMatchPattern())) {
+                            String newHeaders =
+                                    headers.replace(rule.getMatchPattern(), rule.getReplacePattern());
                             rebuildHeaders(msg, newHeaders);
                         }
+                        break;
                     }
-                    break;
-                }
-            case BODY_SIMPLE:
-                {
-                    String body = msg.getRequestBody().toString();
-                    if (body.contains(rule.getMatchPattern())) {
-                        String newBody = body.replace(rule.getMatchPattern(), rule.getReplacePattern());
-                        msg.getRequestBody().setBody(newBody);
-                        msg.getRequestHeader().setContentLength(newBody.length());
-                    }
-                    break;
-                }
-            case BODY_REGEX:
-                {
-                    java.util.regex.Pattern p = rule.getCompiledRegex();
-                    if (p != null) {
-                        String body = msg.getRequestBody().toString();
-                        Matcher m = p.matcher(body);
-                        if (m.find()) {
-                            String newBody = m.replaceAll(rule.getReplacePattern());
-                            msg.getRequestBody().setBody(newBody);
-                            msg.getRequestHeader().setContentLength(newBody.length());
+                case HEADERS_REGEX:
+                    {
+                        Pattern p = rule.getCompiledRegex();
+                        if (p != null) {
+                            String headers = msg.getRequestHeader().getHeadersAsString();
+                            Matcher m = p.matcher(headers);
+                            if (m.find()) {
+                                String newHeaders = m.replaceAll(rule.getReplacePattern());
+                                rebuildHeaders(msg, newHeaders);
+                            }
                         }
+                        break;
                     }
+                case BODY_SIMPLE:
+                    {
+                        String body = msg.getRequestBody().toString();
+                        if (body.contains(rule.getMatchPattern())) {
+                            String newBody = body.replace(rule.getMatchPattern(), rule.getReplacePattern());
+                            setRequestBody(msg, newBody);
+                        }
+                        break;
+                    }
+                case BODY_REGEX:
+                    {
+                        Pattern p = rule.getCompiledRegex();
+                        if (p != null) {
+                            String body = msg.getRequestBody().toString();
+                            Matcher m = p.matcher(body);
+                            if (m.find()) {
+                                String newBody = m.replaceAll(rule.getReplacePattern());
+                                setRequestBody(msg, newBody);
+                            }
+                        }
+                        break;
+                    }
+                default:
                     break;
-                }
+            }
+        } catch (RuntimeException e) {
+            LOGGER.warn("Failed to apply match/replace rule '{}': {}", rule, e.getMessage());
         }
     }
 
-    /** Rebuilds request headers from a raw header string. */
+    private static void setRequestBody(HttpMessage msg, String newBody) {
+        // Encode with the same charset that decoded the body, so other bytes do not change.
+        msg.getRequestBody().setBody(newBody);
+        msg.getRequestHeader().setContentLength(msg.getRequestBody().length());
+    }
+
+    /** Rebuilds request headers from a raw header string, removing headers no longer present. */
     private static void rebuildHeaders(HttpMessage msg, String newHeaders) {
-        String[] lines = newHeaders.split("\r\n");
+        List<String> currentNames = new ArrayList<>();
+        for (HttpHeaderField field : msg.getRequestHeader().getHeaders()) {
+            if (!currentNames.contains(field.getName())) {
+                currentNames.add(field.getName());
+            }
+        }
+        for (String name : currentNames) {
+            msg.getRequestHeader().setHeader(name, null);
+        }
+
+        String[] lines = newHeaders.split("\\r?\\n");
         for (String line : lines) {
             int colonIdx = line.indexOf(':');
             if (colonIdx > 0) {
                 String name = line.substring(0, colonIdx).trim();
                 String value = line.substring(colonIdx + 1).trim();
-                msg.getRequestHeader().setHeader(name, value);
+                if (!name.isEmpty()) {
+                    msg.getRequestHeader().addHeader(name, value);
+                }
             }
         }
     }
 
-    /**
-     * Calculates the total size of an HTTP message (headers + body).
-     */
+    /** Calculates the total size of an HTTP message (headers + body) in bytes. */
     private static int getMessageSize(HttpMessage msg) {
         int size = 0;
         if (msg.getRequestHeader() != null) {
-            size += msg.getRequestHeader().toString().length();
+            size += msg.getRequestHeader().toString().getBytes(StandardCharsets.UTF_8).length;
         }
         if (msg.getRequestBody() != null) {
             size += msg.getRequestBody().length();
         }
         if (msg.getResponseHeader() != null) {
-            size += msg.getResponseHeader().toString().length();
+            size += msg.getResponseHeader().toString().getBytes(StandardCharsets.UTF_8).length;
         }
         if (msg.getResponseBody() != null) {
             size += msg.getResponseBody().length();
@@ -371,12 +409,14 @@ public class RequestModifier {
         return size;
     }
 
-    /**
-     * Formats a byte count as a human-readable string.
-     */
+    /** Formats a byte count as a human-readable string. */
     private static String formatSize(int bytes) {
-        if (bytes < 1024) return bytes + " B";
-        if (bytes < 1024 * 1024) return String.format("%.1f KB", bytes / 1024.0);
+        if (bytes < 1024) {
+            return bytes + " B";
+        }
+        if (bytes < 1024 * 1024) {
+            return String.format("%.1f KB", bytes / 1024.0);
+        }
         return String.format("%.1f MB", bytes / (1024.0 * 1024));
     }
 }

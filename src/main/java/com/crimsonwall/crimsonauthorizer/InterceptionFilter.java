@@ -65,7 +65,10 @@ public class InterceptionFilter {
             case URL_NOT_REGEX:
                 {
                     Pattern p = rule.getCompiledRegex();
-                    return p == null || !p.matcher(msg.getRequestHeader().getURI().toString()).find();
+                    if (p == null) {
+                        return false;
+                    }
+                    return !p.matcher(msg.getRequestHeader().getURI().toString()).find();
                 }
             case REQUEST_HEADERS_CONTAIN:
                 return msg.getRequestHeader().getHeadersAsString().contains(rule.getPattern());

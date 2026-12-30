@@ -26,9 +26,11 @@ import java.util.List;
 import javax.swing.BorderFactory;
 import javax.swing.DefaultListModel;
 import javax.swing.JButton;
+import javax.swing.JCheckBox;
 import javax.swing.JComboBox;
 import javax.swing.JLabel;
 import javax.swing.JList;
+import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
 import javax.swing.JTextField;
@@ -49,7 +51,10 @@ public final class MatchReplacePanel extends JPanel {
     private final JComboBox<ApplyTarget> targetCombo = new JComboBox<>(ApplyTarget.values());
     private final JTextField matchField = new JTextField(20);
     private final JTextField replaceField = new JTextField(20);
+    private final JCheckBox enabledCheckBox = new JCheckBox(
+            Constant.messages.getString("crimsonautorize.label.enabled"), true);
     private final JButton addButton;
+    private final JButton updateButton;
     private final JButton removeButton;
 
     public MatchReplacePanel() {
@@ -57,7 +62,6 @@ public final class MatchReplacePanel extends JPanel {
         setBorder(BorderFactory.createTitledBorder(
                 Constant.messages.getString("crimsonautorize.matchreplace.title")));
 
-        // Input panel
         JPanel inputPanel = new JPanel(new GridBagLayout());
         GridBagConstraints gbc = new GridBagConstraints();
         gbc.insets = new Insets(3, 3, 3, 3);
@@ -87,41 +91,86 @@ public final class MatchReplacePanel extends JPanel {
         gbc.weightx = 1;
         inputPanel.add(replaceField, gbc);
 
-        // Buttons
+        gbc.gridx = 0;
+        gbc.gridy = 3;
+        gbc.gridwidth = 2;
+        inputPanel.add(enabledCheckBox, gbc);
+
         JPanel buttonPanel = new JPanel();
         addButton = new JButton(Constant.messages.getString("crimsonautorize.matchreplace.add"));
         addButton.setToolTipText(Constant.messages.getString("crimsonautorize.tooltip.addRule"));
+        updateButton = new JButton(Constant.messages.getString("crimsonautorize.button.update"));
         removeButton = new JButton(Constant.messages.getString("crimsonautorize.matchreplace.remove"));
         removeButton.setToolTipText(Constant.messages.getString("crimsonautorize.tooltip.removeRule"));
 
         addButton.addActionListener(e -> addRule());
+        updateButton.addActionListener(e -> updateRule());
         removeButton.addActionListener(e -> removeRule());
 
         buttonPanel.add(addButton);
+        buttonPanel.add(updateButton);
         buttonPanel.add(removeButton);
 
-        gbc.gridx = 0;
-        gbc.gridy = 3;
-        gbc.gridwidth = 2;
+        gbc.gridy = 4;
         inputPanel.add(buttonPanel, gbc);
 
         add(inputPanel, BorderLayout.NORTH);
 
-        // Rule list
         ruleList.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         ruleList.addListSelectionListener(new RuleSelectionListener());
         JScrollPane listScroll = new JScrollPane(ruleList);
         add(listScroll, BorderLayout.CENTER);
+        updateButtonStates();
+    }
+
+    private void updateButtonStates() {
+        boolean selected = ruleList.getSelectedIndex() >= 0;
+        updateButton.setEnabled(selected);
+        removeButton.setEnabled(selected);
+    }
+
+    private MatchReplaceRule readFields() {
+        ApplyTarget target = (ApplyTarget) targetCombo.getSelectedItem();
+        String match = matchField.getText().trim();
+        String replace = replaceField.getText();
+        if (match.isEmpty()) {
+            return null;
+        }
+        MatchReplaceRule rule = new MatchReplaceRule(target, match, replace, enabledCheckBox.isSelected());
+        if (!rule.validateRegex()) {
+            JOptionPane.showMessageDialog(
+                    this,
+                    Constant.messages.getString("crimsonautorize.error.invalidPattern"),
+                    Constant.messages.getString("crimsonautorize.matchreplace.title"),
+                    JOptionPane.ERROR_MESSAGE);
+            return null;
+        }
+        return rule;
     }
 
     private void addRule() {
-        ApplyTarget target = (ApplyTarget) targetCombo.getSelectedItem();
-        String match = matchField.getText().trim();
-        String replace = replaceField.getText().trim();
-        if (match.isEmpty()) return;
-        listModel.addElement(new MatchReplaceRule(target, match, replace, true));
+        MatchReplaceRule rule = readFields();
+        if (rule == null) {
+            return;
+        }
+        listModel.addElement(rule);
+        ruleList.setSelectedIndex(listModel.size() - 1);
         matchField.setText("");
         replaceField.setText("");
+        enabledCheckBox.setSelected(true);
+    }
+
+    private void updateRule() {
+        int idx = ruleList.getSelectedIndex();
+        if (idx < 0) {
+            return;
+        }
+        MatchReplaceRule rule = readFields();
+        if (rule == null) {
+            return;
+        }
+        listModel.set(idx, rule);
+        ruleList.setSelectedIndex(idx);
     }
 
     private void removeRule() {
@@ -129,6 +178,7 @@ public final class MatchReplacePanel extends JPanel {
         if (idx >= 0) {
             listModel.remove(idx);
         }
+        updateButtonStates();
     }
 
     private class RuleSelectionListener implements ListSelectionListener {
@@ -140,23 +190,30 @@ public final class MatchReplacePanel extends JPanel {
                 targetCombo.setSelectedItem(rule.getTarget());
                 matchField.setText(rule.getMatchPattern());
                 replaceField.setText(rule.getReplacePattern());
+                enabledCheckBox.setSelected(rule.isEnabled());
             }
+            updateButtonStates();
         }
     }
 
     public List<MatchReplaceRule> getRules() {
         List<MatchReplaceRule> rules = new ArrayList<>();
         for (int i = 0; i < listModel.size(); i++) {
-            rules.add(listModel.getElementAt(i));
+            rules.add(listModel.getElementAt(i).copy());
         }
         return rules;
     }
 
     public void setRules(List<MatchReplaceRule> rules) {
         listModel.clear();
-        for (MatchReplaceRule rule : rules) {
-            listModel.addElement(rule);
+        if (rules != null) {
+            for (MatchReplaceRule rule : rules) {
+                if (rule != null) {
+                    listModel.addElement(rule.copy());
+                }
+            }
         }
+        updateButtonStates();
     }
 
     public void clear() {

@@ -42,13 +42,16 @@ import javax.swing.JTabbedPane;
 import javax.swing.JTextPane;
 import javax.swing.SwingUtilities;
 import javax.swing.Timer;
+import javax.swing.UIManager;
 import javax.swing.event.AncestorEvent;
 import javax.swing.event.AncestorListener;
 import javax.swing.text.SimpleAttributeSet;
 import javax.swing.text.StyleConstants;
 import javax.swing.text.StyledDocument;
+import org.parosproxy.paros.Constant;
 import org.parosproxy.paros.network.HttpBody;
 import org.parosproxy.paros.network.HttpHeader;
+import org.parosproxy.paros.network.HttpHeaderField;
 import org.parosproxy.paros.network.HttpMessage;
 import org.zaproxy.zap.utils.ZapXmlConfiguration;
 
@@ -108,6 +111,10 @@ public final class HttpMessageViewer extends JPanel {
     private static volatile ZapXmlConfiguration cachedConfig;
 
     // Colour attributes
+    private final boolean darkTheme;
+    private final Color themeBackground;
+    private final Color themeForeground;
+
     private final SimpleAttributeSet attrMethod;
     private final SimpleAttributeSet attrUrl;
     private final SimpleAttributeSet attrHeaderName;
@@ -120,23 +127,30 @@ public final class HttpMessageViewer extends JPanel {
     private final SimpleAttributeSet attrModifiedFg;
     private final SimpleAttributeSet attrAddedBg;
     private final SimpleAttributeSet attrAddedFg;
+    private final SimpleAttributeSet attrRemovedFg;
 
     public HttpMessageViewer() {
         horizontal = loadHorizontal();
+        darkTheme = isDarkTheme();
+        Color uiBg = UIManager.getColor("TextPane.background");
+        Color uiFg = UIManager.getColor("TextPane.foreground");
+        themeBackground = darkTheme ? COLOR_BG : (uiBg != null ? uiBg : Color.WHITE);
+        themeForeground = darkTheme ? new Color(190, 195, 205) : (uiFg != null ? uiFg : Color.BLACK);
 
-        // Initialize colour attributes
-        attrMethod = createStyle(COLOR_NUMBER);
-        attrUrl = createStyle(COLOR_STRING);
-        attrHeaderName = createStyle(COLOR_KEY);
-        attrHeaderValue = createStyle(COLOR_STRING);
-        attrBody = createStyle(new Color(180, 180, 180));
-        attrStatusCode = createStyle(COLOR_KEY);
-        attrStatusText = createStyle(new Color(100, 100, 100));
-        attrPunct = createStyle(COLOR_PUNCT);
+        // Initialize colour attributes (adaptive to light/dark ZAP themes)
+        attrMethod = createStyle(adaptive(COLOR_NUMBER));
+        attrUrl = createStyle(adaptive(COLOR_STRING));
+        attrHeaderName = createStyle(adaptive(COLOR_KEY));
+        attrHeaderValue = createStyle(adaptive(COLOR_STRING));
+        attrBody = createStyle(themeForeground);
+        attrStatusCode = createStyle(adaptive(COLOR_KEY));
+        attrStatusText = createStyle(themeForeground);
+        attrPunct = createStyle(adaptive(COLOR_PUNCT));
         attrModifiedBg = createStyle(COLOR_MODIFIED_FG, COLOR_MODIFIED_BG);
         attrModifiedFg = createStyle(COLOR_MODIFIED_FG, COLOR_MODIFIED_BG);
         attrAddedBg = createStyle(COLOR_ADDED_FG, COLOR_ADDED_BG);
         attrAddedFg = createStyle(COLOR_ADDED_FG, COLOR_ADDED_BG);
+        attrRemovedFg = createStyle(COLOR_REMOVED_FG);
 
         // Create text panes
         requestPane = createTextPane();
@@ -186,7 +200,7 @@ public final class HttpMessageViewer extends JPanel {
         JPanel buttons = new JPanel(new java.awt.FlowLayout(java.awt.FlowLayout.LEFT, 0, 0));
 
         toggleButton = new JButton();
-        toggleButton.setToolTipText("Toggle between horizontal and vertical layout");
+        toggleButton.setToolTipText(Constant.messages.getString("crimsonautorize.viewer.toggleLayout"));
         toggleButton.addActionListener(e -> toggleLayout());
         buttons.add(toggleButton);
 
@@ -196,7 +210,8 @@ public final class HttpMessageViewer extends JPanel {
 
     private JPanel createHalfPanel(boolean isRequest) {
         JPanel panel = new JPanel(new BorderLayout());
-        JLabel label = new JLabel(isRequest ? "Request" : "Response");
+        JLabel label = new JLabel(Constant.messages.getString(
+                isRequest ? "crimsonautorize.tab.request" : "crimsonautorize.tab.response"));
         label.setFont(label.getFont().deriveFont(Font.BOLD, 12.0f));
         label.setForeground(new Color(220, 20, 60));
         label.setBorder(BorderFactory.createEmptyBorder(2, 4, 2, 4));
@@ -264,14 +279,12 @@ public final class HttpMessageViewer extends JPanel {
     }
 
     private void updateToggleIcon() {
-        ImageIcon icon = horizontal ? getVerticalIcon() : getHorizontalIcon();
-        if (icon != null) {
-            toggleButton.setIcon(icon);
-            toggleButton.setText(null);
-        } else {
-            toggleButton.setIcon(null);
-            toggleButton.setText(horizontal ? "≡" : "∴");
-        }
+        toggleButton.setIcon(null);
+        String label = Constant.messages.getString(horizontal
+                ? "crimsonautorize.viewer.switchToVertical"
+                : "crimsonautorize.viewer.switchToHorizontal");
+        toggleButton.setText(label);
+        toggleButton.setToolTipText(label);
     }
 
     private static ImageIcon getVerticalIcon() {
@@ -391,15 +404,25 @@ public final class HttpMessageViewer extends JPanel {
                 if (requester != null) {
                     try {
                         java.lang.reflect.Method method =
-                                requester.getClass().getMethod("displayMessage",
-                                        org.zaproxy.zap.extension.httppanel.Message.class);
+                                requester.getClass().getMethod("newRequesterPane", HttpMessage.class);
                         method.invoke(requester, msg);
                         return;
+                    } catch (NoSuchMethodException ex) {
+                        try {
+                            java.lang.reflect.Method method =
+                                    requester.getClass().getMethod("displayMessage",
+                                            org.zaproxy.zap.extension.httppanel.Message.class);
+                            method.invoke(requester, msg);
+                            return;
+                        } catch (Exception ex2) {
+                            // Fall through to fallback
+                        }
                     } catch (Exception ex) {
                         // Fall through to fallback
                     }
                 }
             }
+            org.parosproxy.paros.view.View.getSingleton().getRequestPanel().setMessage(msg);
         } catch (Exception ex) {
             // Ignore errors
         }
@@ -472,13 +495,20 @@ public final class HttpMessageViewer extends JPanel {
             for (String[] header : deferredHeaders) {
                 renderHeader(header[0], header[1], header[2], diffNames, original, requestDoc, true);
             }
+            if (original != null && original.getRequestHeader() != null) {
+                renderRemovedHeaders(original.getRequestHeader(), msg.getRequestHeader(), requestDoc);
+            }
 
             // Blank line before body
             append(requestDoc, "\n", attrPunct);
 
-            // Body
+            // Body with simple line-level diff highlighting
             if (msg.getRequestBody() != null && msg.getRequestBody().length() > 0) {
-                append(requestDoc, msg.getRequestBody().toString(), attrBody);
+                String originalBody =
+                        original != null && original.getRequestBody() != null
+                                ? original.getRequestBody().toString()
+                                : null;
+                renderBody(requestDoc, msg.getRequestBody().toString(), originalBody);
             }
         } catch (Exception e) {
             append(requestDoc, "[Error rendering request: " + e.getMessage() + "]", attrPunct);
@@ -514,6 +544,45 @@ public final class HttpMessageViewer extends JPanel {
         append(doc, value + "\n", valueStyle);
     }
 
+    /** Renders headers present in the original message but missing from the current one. */
+    private void renderRemovedHeaders(HttpHeader original, HttpHeader current, StyledDocument doc) {
+        if (original == null || current == null) {
+            return;
+        }
+        for (HttpHeaderField field : original.getHeaders()) {
+            String name = field.getName();
+            if (name == null || name.isEmpty()) {
+                continue;
+            }
+            if (current.getHeader(name) == null) {
+                append(doc, "- " + name + ": " + field.getValue() + "\n", attrRemovedFg);
+            }
+        }
+    }
+
+    /** Renders a body, highlighting lines not present in the original body. */
+    private void renderBody(StyledDocument doc, String body, String originalBody) {
+        if (body == null || body.isEmpty()) {
+            return;
+        }
+        if (originalBody == null || originalBody.equals(body)) {
+            append(doc, body, attrBody);
+            return;
+        }
+        Set<String> originalLines = new HashSet<>();
+        for (String line : originalBody.split("\\r?\\n", -1)) {
+            originalLines.add(line);
+        }
+        String[] lines = body.split("\\r?\\n", -1);
+        for (int i = 0; i < lines.length; i++) {
+            boolean changed = !originalLines.contains(lines[i]);
+            append(doc, lines[i], changed ? attrAddedFg : attrBody);
+            if (i < lines.length - 1) {
+                append(doc, "\n", changed ? attrAddedFg : attrBody);
+            }
+        }
+    }
+
     // ---- Response rendering ----
 
     private void renderResponse(HttpMessage msg, HttpMessage original) {
@@ -534,7 +603,8 @@ public final class HttpMessageViewer extends JPanel {
                 append(responseDoc, "Showing headers and status only:\n\n", attrBody);
                 // Show just headers for large responses
                 append(responseDoc, msg.getResponseHeader().toString(), attrHeaderValue);
-                append(responseDoc, "\n[Body truncated: " + formatSize(msg.getResponseBody().length()) + "]\n", attrBody);
+                int bodyLen = msg.getResponseBody() != null ? msg.getResponseBody().length() : 0;
+                append(responseDoc, "\n[Body truncated: " + formatSize(bodyLen) + "]\n", attrBody);
                 return;
             }
 
@@ -542,12 +612,17 @@ public final class HttpMessageViewer extends JPanel {
             String version = msg.getResponseHeader().getVersion();
             int statusCode = msg.getResponseHeader().getStatusCode();
             String reason = msg.getResponseHeader().getReasonPhrase();
+            boolean statusChanged = original != null
+                    && original.getResponseHeader() != null
+                    && original.getResponseHeader().getStatusCode() != statusCode;
 
             String responseVersion = version.toUpperCase().startsWith("HTTP/")
                     ? version : "HTTP/" + version;
             append(responseDoc, responseVersion + " ", attrPunct);
-            append(responseDoc, String.valueOf(statusCode) + " ", getStatusAttr(statusCode));
-            append(responseDoc, (reason != null ? reason : "") + "\n", attrStatusText);
+            append(responseDoc, String.valueOf(statusCode) + " ",
+                    statusChanged ? attrModifiedFg : getStatusAttr(statusCode));
+            append(responseDoc, (reason != null ? reason : "") + "\n",
+                    statusChanged ? attrModifiedFg : attrStatusText);
 
             // Headers with diff
             Set<String> diffNames = original != null
@@ -583,13 +658,20 @@ public final class HttpMessageViewer extends JPanel {
             for (String[] header : deferredHeaders) {
                 renderHeader(header[0], header[1], header[2], diffNames, original, responseDoc, false);
             }
+            if (original != null && original.getResponseHeader() != null) {
+                renderRemovedHeaders(original.getResponseHeader(), msg.getResponseHeader(), responseDoc);
+            }
 
             // Blank line before body
             append(responseDoc, "\n", attrPunct);
 
-            // Body
+            // Body with simple line-level diff highlighting
             if (msg.getResponseBody() != null && msg.getResponseBody().length() > 0) {
-                append(responseDoc, msg.getResponseBody().toString(), attrBody);
+                String originalBody =
+                        original != null && original.getResponseBody() != null
+                                ? original.getResponseBody().toString()
+                                : null;
+                renderBody(responseDoc, msg.getResponseBody().toString(), originalBody);
             }
         } catch (Exception e) {
             append(responseDoc, "[Error rendering response: " + e.getMessage() + "]", attrPunct);
@@ -652,6 +734,22 @@ public final class HttpMessageViewer extends JPanel {
         return s;
     }
 
+    private static boolean isDarkTheme() {
+        Color bg = UIManager.getColor("TextPane.background");
+        if (bg == null) {
+            return true;
+        }
+        double luminance = 0.299 * bg.getRed() + 0.587 * bg.getGreen() + 0.114 * bg.getBlue();
+        return luminance < 128;
+    }
+
+    private Color adaptive(Color darkColor) {
+        if (darkTheme) {
+            return darkColor;
+        }
+        return darkColor.darker();
+    }
+
     private SimpleAttributeSet getStatusAttr(int statusCode) {
         if (statusCode >= 200 && statusCode < 300) {
             return attrStatus_2XX;
@@ -696,8 +794,9 @@ public final class HttpMessageViewer extends JPanel {
     private JTextPane createTextPane() {
         JTextPane pane = new JTextPane();
         pane.setEditable(false);
-        pane.setBackground(COLOR_BG);
-        pane.setCaretColor(Color.WHITE);
+        pane.setBackground(themeBackground);
+        pane.setForeground(themeForeground);
+        pane.setCaretColor(themeForeground);
         return pane;
     }
 
@@ -744,9 +843,12 @@ public final class HttpMessageViewer extends JPanel {
                         new File(org.parosproxy.paros.Constant.getZapHome(), CONFIG_DIR),
                         CONFIG_FILE);
                 configFile.getParentFile().mkdirs();
-                cachedConfig = configFile.exists()
-                        ? new ZapXmlConfiguration(configFile)
-                        : new ZapXmlConfiguration();
+                if (configFile.exists()) {
+                    cachedConfig = new ZapXmlConfiguration(configFile);
+                } else {
+                    cachedConfig = new ZapXmlConfiguration();
+                    cachedConfig.setFileName(configFile.getAbsolutePath());
+                }
             } catch (Exception e) {
                 // ignore
             }

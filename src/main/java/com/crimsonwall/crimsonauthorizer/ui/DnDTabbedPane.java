@@ -65,6 +65,7 @@ public final class DnDTabbedPane extends JTabbedPane {
     private final transient DropTargetListener dropTargetListener;
     private int dragTabIndex = -1;
     private boolean hasInstalledGlassPane = false;
+    private Component previousGlassPane;
 
     /**
      * Custom glass pane for rendering the drag ghost image and drop indicator.
@@ -246,6 +247,7 @@ public final class DnDTabbedPane extends JTabbedPane {
                 javax.swing.JRootPane rootPane = (javax.swing.JRootPane) ancestor;
                 Component currentGlassPane = rootPane.getGlassPane();
                 if (currentGlassPane != glassPane) {
+                    previousGlassPane = currentGlassPane;
                     rootPane.setGlassPane(glassPane);
                 }
                 hasInstalledGlassPane = true;
@@ -379,6 +381,22 @@ public final class DnDTabbedPane extends JTabbedPane {
         installGlassPane();
     }
 
+    @Override
+    public void removeNotify() {
+        try {
+            Container ancestor = getTopLevelAncestor();
+            if (ancestor instanceof javax.swing.JRootPane) {
+                javax.swing.JRootPane rootPane = (javax.swing.JRootPane) ancestor;
+                if (rootPane.getGlassPane() == glassPane) {
+                    rootPane.setGlassPane(previousGlassPane != null ? previousGlassPane : new JPanel());
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        hasInstalledGlassPane = false;
+        super.removeNotify();
+    }
+
     /**
      * Checks if a tab index is fixed (should not be draggable).
      * Original (index 0) is always fixed.
@@ -408,12 +426,11 @@ public final class DnDTabbedPane extends JTabbedPane {
      * Returns 2 if both Original and Unauthenticated exist.
      */
     private int getFirstDraggableIndex() {
-        if (getTabCount() > 1) {
-            String title = getTitleAt(1);
-            if (title != null && title.contains("Unauthenticated")) {
-                return 2; // Unauthenticated exists, user tabs start at 2
+        for (int i = 0; i < getTabCount(); i++) {
+            if (!isFixedTabIndex(i)) {
+                return i;
             }
         }
-        return 1; // Only Original exists, user tabs start at 1
+        return getTabCount();
     }
 }

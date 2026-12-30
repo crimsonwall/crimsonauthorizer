@@ -22,13 +22,17 @@ Crimson Authorizer is designed to fit naturally into your penetration testing wo
 
 ### Step 2: Configure Test Users
 
-1. **Open the Users tab** in the Crimson Authorizer panel
-2. **Click "Parse Headers"** then **click "Add User"** and enter a name (e.g., "user1", "employee", "tester")
-3. **Paste the captured headers** into the "Paste Raw Headers" text area
-4. **Click "Parse Headers"** to automatically extract header names and values
-5. **Repeat** the process (click "Parse Headers", then "Ok") for each additional user role you want to test
+Tip: you can also right-click a captured authenticated request in History or Sites and choose
+**Add Crimson Authorizer Test User** to prefill the user dialog with its credential headers.
 
-You can also manually add headers by clicking the "Add Header" button in the parsed headers table.
+1. **Open the Users tab** in the Crimson Authorizer panel
+2. **Click "Add User"** and enter a name (e.g., "user1", "employee", "tester")
+3. **Paste the captured headers** into the "Paste Raw Headers" text area (or use "Paste from Clipboard")
+4. **Click "Parse Headers"** to automatically extract header names and values into the parsed headers table
+5. Optionally configure session validation, detector rules and match/replace rules on the other tabs of the user dialog
+6. **Click "OK"** to save the user, and repeat for each additional user role you want to test
+
+You can also manually add headers by clicking the "Add Header" button in the parsed headers table. Passwords/tokens are masked in the users table.
 
 ### Step 3: Log In as Administrator
 
@@ -54,8 +58,10 @@ Results appear in the table as they are discovered:
 
 - **Bypassed** (red) — The unprivileged user or unauthenticated request got the same response as the admin. This is a potential authorization vulnerability.
 - **Enforced** (blue) — The server returned a different response (403, 401, different content, etc.). Authorization is working correctly.
-- **Not sure** (yellow) — The plugin cannot determine from the responses alone. Manual inspection required.
-- **Skipped** (grey) — The the specified headers were not found in the request and the request was skipped as a result.
+- **Undetermined** (yellow) — The plugin cannot determine from the responses alone (including 204 no-content, server errors and network failures). Manual inspection required.
+- **Skipped** (grey) — The specified headers were not found in the request, or the message exceeded the size limit.
+- **Invalid Session** — The user's session validation check failed; the test was not run.
+- **Disabled** — The user is disabled in configuration.
 
 Click any row to view the detailed request/response comparison in the tabs below:
 - **Original tab** — Your admin request/response
@@ -83,34 +89,51 @@ The detection logic compares three aspects of the original (authenticated) respo
    - Identical bodies with success status (2xx) → **BYPASSED**
    - Identical bodies with error status (4xx/5xx) → **ENFORCED**
    - Different bodies → **UNDETERMINED**
+   - **Fuzzy comparison**: Configure a similarity threshold (e.g. 95%) and strip regexes to handle dynamic tokens (CSRF, timestamps, UUIDs) that cause false UNDETERMINED verdicts
 
 3. **Special Handling for 304/204**:
-   - `204 No Content`: Skipped (no body to compare)
-   - `304 Not Modified`: Both get 304 → **BYPASSED** (unauth user gets cached access)
+   - `204 No Content`: Skipped by default (configurable in Options); if tested explicitly, returns **Undetermined** because there is no body to compare
+   - `304 Not Modified`: Both get 304 → **BYPASSED** (unauth user gets cached access); mixed statuses are compared conservatively
+   - Server errors (5xx) and transport/network failures return **Undetermined**, never a false **Enforced** verdict
+   - Redirects with different `Location` headers are treated as **Enforced**
 
 ### Test Configuration
 
-- **Multiple test users**: Configure unlimited users with credential headers
+- **Multiple test users**: Configure users with credential headers, detector rules and match/replace rules
 - **Unauthenticated testing**: Test without any authentication
-- **Header substitution**: Automatically substitutes user-specific headers (Cookie, Authorization, etc.)
-- **Match/Replace rules**: Transform requests before replaying (regex support)
-- **Smart header injection**: Only tests requests where required headers exist in original request
+- **Header substitution**: Automatically substitutes user-specific headers (Cookie, Authorization, etc.), with configurable exact/regex header stripping
+- **Match/Replace rules**: Per-user transform rules for headers and bodies before replaying (simple and regex support)
+- **Smart header injection**: Only tests requests where required headers exist in the original request
+- **Session validation**: Configure a validation URL and regex per user to detect expired session tokens; includes a "Test Validation" button, and transient validation/network errors do not produce false `Session Invalid` verdicts
+- **Automatic CSRF/dynamic token replacement**: captures CSRF/nonce tokens from each user's token headers/cookies or validation response and substitutes them into replayed queries, headers, cookies and bodies
+- **Semantic detection**: response classifier (login/denial/rate-limit/WAF/5xx/network), JSON structural comparison, confidence + reason codes, baseline validity checks
+- **Safe-by-default automation**: read-only default, destructive endpoint risk filtering, allowed-host allowlist, request budget, per-run delay, adaptive 429/503 backoff, consent confirmation
+- **Coverage & policy**: Coverage tab, expected-access matrix (role/method/endpoint -> ALLOW/DENY), opt-in safe sibling method probing and bounded read-only numeric ID variation
+- **Run comparison & reporting**: new/regressed/fixed/open comparison on Load Results, SARIF 2.1.0 and JUnit XML exports (redacted), encrypted AES-GCM user-profile export
+- **ZAP user binding**: optional reuse of ZAP Context Users with matching names
+- **Scope and safety controls**: Optional in-scope-only enforcement, safe-methods-only mode, and configurable interception filters (URL, headers, response body, methods)`
 
 ### Message Viewers
 
-- **Request/Response tabs**: Color-coded One Dark theme syntax highlighting
-- **Diff highlighting**: Modified/added headers highlighted in yellow/green
-- **Send to Requester**: Right-click to resend any message in ZAP's Requester tab
+- **Request/Response tabs**: Theme-aware color-coded viewer (adapts to light/dark ZAP themes)
+- **Diff highlighting**: Modified/added headers highlighted, removed headers shown in red, changed status lines and body lines highlighted
+- **Send to Requester**: Right-click to resend any message in ZAP's Requester tab (with fallback to the Request panel)
 - **Copy URL**: Quick URL copying from context menu
-- **Draggable user tabs**: Reorder user result tabs (Original and Unauthenticated are fixed)
+- **Draggable user tabs**: Reorder user result tabs (Original and Unauthenticated remain fixed and order is preserved across refreshes)
 
 ### Results Table
 
-- **Live results**: Auto-scrolls to new bypasses (click any row to disable)
-- **Status summary**: Shows total, enforced, bypassed, and undetermined counts
-- **Sortable columns**: Click headers to sort
-- **Per-user columns**: Each user gets status and response length columns
+- **Live results**: Auto-scrolls to new results (click any row to disable)
+- **Status summary**: Shows total, enforced, bypassed, undetermined, skipped, invalid-session, disabled counts and active testing state
+- **Sortable columns**: Click headers to sort (timestamp, method, URL, original status code/length, per-user status/length)
+- **Per-user columns**: Each user gets status and response length columns; URL tooltips show the full URL
 - **Status indicators**: Color-coded by enforcement status
+- **Filter bar**: Filter results by status (all statuses), in-scope only, and search by method/URL/any status; clear-filters button
+- **Re-test**: Right-click any result to re-run the authorization test with fresh credentials
+- **Filtered export**: CSV/HTML/JSON export includes only visible filtered results, with timestamps, status codes, lengths, manual verdicts and notes
+- **Endpoint grouping**: optional “Group by endpoint” collapses repeated requests with the same method + normalised path template (numeric/UUID segments become `{id}`) and shows a Hits count
+- **Manual review**: double-click or use “Edit Verdict & Notes...” to mark results Confirmed / False Positive / Needs Review and add notes
+- **Save/Load Results**: toolbar buttons persist and restore complete results (including messages, verdicts and notes) as a JSON file
 
 ### Scope and Filtering
 
@@ -120,24 +143,63 @@ The detection logic compares three aspects of the original (authenticated) respo
 
 ### Configuration
 
-- **Tools → Options → Crimson Authorizer**:
-  - Enable/disable unauthenticated testing
-  - Configure file extension exclusions
-  - Set maximum message size and result count limits
-  - Enable/disable alerts to ZAP (authorization bypasses will only appear in the Results table when disabled)
+- **Tools → Options → Crimson Authorizer** (scrollable):
+  - Behaviour: skip 204 responses, test unauthenticated access, test Requester requests, only test in-scope URLs, safe methods only, alerts, AND logic for detector rules
+  - Request deduplication toggle, body inclusion, and window in seconds
+  - Fuzzy body comparison: similarity threshold slider with live value, body strip regexes (default dynamic-token patterns are also applied)
+  - Authentication header stripping (exact names and regex patterns, one per line)
+  - Maximum message size and result limits
+  - File extension exclusions
+
+- **Settings Tab**:
+  - Interception Filters editor (URL, regex, headers, response body, methods, scope, ignore OPTIONS)
+  - Enforcement Detector editor for unauthenticated rules and AND/OR logic
+  - Header stripping lists
+  - Full Application Test: selectable request table (search, in-scope filter, select visible/clear), configurable delay between requests, safe-methods-only and skip-logout options, progress and cancel
+  - Results toolbar: Save Results / Load Results for full session persistence including messages, verdicts and notes
 
 - **Users Tab**:
-  - Add/remove/duplicate/rename test users
-  - Edit user headers directly in the table
-  - Double-click or Edit button for detailed user editing
-  - Paste raw headers and auto-parse into header fields
-  - Enable/disable users without deleting them
+  - Add/remove/duplicate/rename test users with duplicate-name validation
+  - Masked header values with tooltip; session-validation and rule-count columns
+  - Double-click, Edit button, Enter or Delete keyboard shortcuts
+  - Tabbed user dialog: Headers (raw paste + parser + manual headers), Session Validation (with Test Validation), Detector Rules, Match/Replace Rules
+  - Enable/disable users inline without deleting them
+  - Import/export user profiles to JSON with merge/replace/cancel choice
 
 ### Actions
 
-- **Start/Stop**: Toggle authorization testing
-- **Clear Results**: Remove all stored results (with confirmation)
-- **Export**: Export results to CSV or HTML
+- **Start/Stop**: Toggle authorization testing (synchronized with API start/stop)
+- **Clear Results**: Remove all stored results and queued-result state (with confirmation)
+- **Export**: Export visible/filtered results to CSV, HTML, or JSON in the background with overwrite confirmation
+- **Test All URLs**: Jump to the Full Application Test settings and start an in-scope Site Tree test
+- **Send to Crimson Authorizer**: Right-click any request in History or Sites tree to test it manually (offers to start testing if inactive and brings the results panel forward)
+- **Add Crimson Authorizer Test User**: Right-click any request in History/Sites tree to create a test user prefilled with that request's credential/custom headers
+- **Always-visible toolbar**: Start/Stop, Clear, Export and Full Test are available above all tabs; Start automatically switches to Results
+
+### Request Deduplication
+
+SPAs and auto-polling endpoints fire the same request many times. When enabled (default), Crimson Authorizer skips requests it has already tested within a configurable time window (default 5 seconds). The deduplication key is based on method + URL, with an option to include the request body hash.
+
+### ZAP API
+
+The ZAP REST API exposes the following endpoints under `/JSON/crimsonautorize/`:
+
+**Actions**: `start`, `stop`, `clearResults`, `addUser`, `removeUser`, `retest`, `runFullTest`, `cancelFullTest`, `setTestUnauthenticated`, `setEnableAlerts`, `setDeduplicateRequests`, `setDeduplicationWindowMs`, `setDeduplicationIncludeBody`, `setSkipNoContent` (`setIgnore304` alias), `setOnlyInScope`, `setSafeMethodsOnly`, `setTestRequester`, `setUseAndLogic`, `setMaxMessageSizeMb`, `setMaxResults`, `setBodySimilarityThreshold`, `setBodyStripRegexes`, `setAuthHeadersToStrip`, `setAuthHeaderRegexToStrip`, `setExcludeExtensions`, `addUnauthDetectorRule`, `clearUnauthDetectorRules`, `addInterceptionFilter`, `clearInterceptionFilters`
+
+**Views**: `results`, `status`, `users`, `fullTestStatus`, `resultsJson`, `options`
+
+Example:
+```
+/JSON/crimsonautorize/action/runFullTest/?inScopeOnly=true
+/JSON/crimsonautorize/view/fullTestStatus/
+/JSON/crimsonautorize/view/resultsJson/
+```
+
+### User Profile Import/Export
+
+Export all configured users (including headers, detector rules, match/replace rules, and session validation settings) to a JSON file. Import them back after a ZAP restart to restore a multi-user setup without re-pasting headers.
+
+**Security warning**: The exported file contains live session credentials in plaintext. Store it securely and delete it when no longer needed. Users are never auto-persisted by the plugin — import/export is explicitly opt-in.
 
 ## Installation
 
@@ -156,7 +218,7 @@ After installation, enable the plugin to access the Crimson Authorizer functiona
 
 ```bash
 git clone https://github.com/crimsonwall/crimsonauthorizer.git
-cd crimsonauthorize
+cd crimsonauthorizer
 ./gradlew build
 ```
 
@@ -211,6 +273,7 @@ For each intercepted HTTP request (while testing is enabled):
 | **Undetermined** | Cannot determine from responses | Different body content, same status |
 | **Disabled** | User is disabled in configuration | User checkbox unchecked |
 | **Skipped** | Required headers not present in original | Cookie not in original request |
+| **Session Invalid** | User's session token has expired | Validation URL response doesn't match regex |
 
 ### What Gets Flagged as Bypassed
 
@@ -233,10 +296,13 @@ The plugin raises a ZAP alert when the worst status across all tests is **BYPASS
 - This software comes with no warranty. 
 - Manual inspection of all requests and responses recommended.
 - Only tests HTTP(S) requests proxied through ZAP (or manually sent via Requester if enabled)
-- Requires the same headers to exist in the original request for testing (prevents credential leakage)
-- Session tokens must be valid for the test to work
-- 204 No Content responses are skipped (no body to compare)
-- State-changing operations (POST/PUT/DELETE) may cause side effects during testing
+- Injects a header only when the original request has it
+- Binds each test user to a host and sends the credentials to no other host
+- Session tokens must be valid for the test to work; validation errors are treated conservatively
+- 204 No Content responses are skipped by default (configurable); if tested, they produce `Undetermined`
+- State-changing operations (POST/PUT/DELETE/PATCH) may cause side effects during testing — enable "Only test safe methods" for read-only testing; logout/session-destroying paths are skipped by default
+- Automatic CSRF token replacement requires either token headers/cookies in the user's configured credentials or a validation/token source URL per user
+- Scope is enforced when a ZAP scope/context is defined and "Only test URLs in ZAP scope" is enabled (default)
 
 ## License
 

@@ -17,7 +17,10 @@
  */
 package com.crimsonwall.crimsonauthorizer;
 
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.function.Predicate;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.parosproxy.paros.network.HttpMessage;
@@ -35,22 +38,70 @@ public class AuthorizationTester {
     /** Marker set on replayed messages to prevent infinite interception loops. */
     public static final String REPLAY_MARKER = "CrimsonAutorize";
 
+    /** Set while this add-on sends a request. ZAP notifies listeners on the same thread. */
+    private static final ThreadLocal<Boolean> SENDING = ThreadLocal.withInitial(() -> false);
+
+    /** Says if an unbound test user can bind to the host of a request. */
+    private final Predicate<HttpMessage> trustedTarget;
+
     public AuthorizationTester() {
+        this(msg -> false);
+    }
+
+    public AuthorizationTester(Predicate<HttpMessage> trustedTarget) {
+        this.trustedTarget = trustedTarget;
+    }
+
+    /** True while the current thread sends a request of this add-on. */
+    static boolean isOwnSend() {
+        return SENDING.get();
+    }
+
+    static void send(HttpSender sender, HttpMessage msg) throws java.io.IOException {
+        SENDING.set(true);
+        try {
+            sender.sendAndReceive(msg);
+        } finally {
+            SENDING.remove();
+        }
+    }
+
+    private static HttpSender newSender() {
+        HttpSender sender = new HttpSender(HttpSender.MANUAL_REQUEST_INITIATOR);
+        // The global cookie store would add a session to the unauthenticated request.
+        sender.setUseCookies(false);
+        return sender;
+    }
+
+    // A 304 baseline has no content. Ask again without the conditional headers.
+    private HttpMessage freshBaseline(HttpMessage original, RunPolicy policy) {
+        try {
+            if (original.getResponseHeader().getStatusCode() != 304
+                    || (policy != null && !policy.canSend())) {
+                return original;
+            }
+            HttpMessage fresh = RequestModifier.cloneMessage(original);
+            for (String name :
+                    new String[] {"If-None-Match", "If-Modified-Since", "If-Range", "If-Match"}) {
+                fresh.getRequestHeader().setHeader(name, null);
+            }
+            if (policy != null) {
+                policy.waitTurn();
+            }
+            send(newSender(), fresh);
+            if (policy != null) {
+                policy.recordResponse(fresh);
+            }
+            return fresh;
+        } catch (Exception e) {
+            LOGGER.warn("Could not get a new baseline: {}", e.getMessage());
+            return original;
+        }
     }
 
     /**
      * Tests a single intercepted request against all configured users and optionally unauthenticated
      * access.
-     *
-     * @param originalMessage The intercepted authenticated message (with response).
-     * @param users List of user credentials to test.
-     * @param testUnauthenticated Whether to also test without any credentials.
-     * @param unauthDetectorRules Rules for unauthenticated enforcement detection.
-     * @param useAndLogic Whether to use AND logic for detector rules.
-     * @param authHeadersToStrip Exact header names to remove when swapping authentication credentials.
-     * @param authHeaderRegexToStrip Regex patterns for header names to remove.
-     * @param maxMessageSize Maximum message size in bytes (0 for no limit).
-     * @return The authorization result, or null if testing failed.
      */
     public AuthorizationResult testRequest(
             HttpMessage originalMessage,
@@ -60,31 +111,49 @@ public class AuthorizationTester {
             boolean useAndLogic,
             List<String> authHeadersToStrip,
             List<String> authHeaderRegexToStrip,
-            int maxMessageSize) {
+            int maxMessageSize,
+            int bodySimilarityThreshold,
+            java.util.List<java.util.regex.Pattern> bodyStripRegexes,
+            boolean replaceDynamicTokens,
+            boolean useZapUsers,
+            RunPolicy policy) {
 
-        String method = originalMessage.getRequestHeader().getMethod();
-        String url = originalMessage.getRequestHeader().getURI().toString();
+        HttpMessage snapshot = originalMessage.cloneAll();
+        snapshot.setUserObject(null);
+        snapshot = freshBaseline(snapshot, policy);
+
+        String method = snapshot.getRequestHeader().getMethod();
+        String url = snapshot.getRequestHeader().getURI().toString();
         int origLength =
-                originalMessage.getResponseBody() != null ? originalMessage.getResponseBody().length() : 0;
+                snapshot.getResponseBody() != null ? snapshot.getResponseBody().length() : 0;
 
-        AuthorizationResult result = new AuthorizationResult(0, method, url, originalMessage, origLength);
-        HttpSender sender = new HttpSender(HttpSender.MANUAL_REQUEST_INITIATOR);
+        AuthorizationResult result = new AuthorizationResult(0, method, url, snapshot, origLength);
+        HttpSender sender = newSender();
 
         if (testUnauthenticated) {
             testUnauthenticated(
-                    sender, originalMessage, result, unauthDetectorRules, useAndLogic,
-                    authHeadersToStrip, authHeaderRegexToStrip, maxMessageSize);
+                    sender, snapshot, result, unauthDetectorRules, useAndLogic,
+                    authHeadersToStrip, authHeaderRegexToStrip, maxMessageSize,
+                    bodySimilarityThreshold, bodyStripRegexes, policy);
         }
 
         for (AuthCredentials user : users) {
+            if (Thread.currentThread().isInterrupted()) {
+                break;
+            }
+            if (user == null) {
+                continue;
+            }
             if (!user.isEnabled()) {
                 result.addUserResult(
                         new AuthorizationResult.UserTestResult(
                                 user.getUserName(), null, EnforcementStatus.DISABLED));
                 continue;
             }
-            testUser(sender, originalMessage, user, result, useAndLogic,
-                    authHeadersToStrip, authHeaderRegexToStrip, maxMessageSize);
+            testUser(sender, snapshot, user, result, useAndLogic,
+                    authHeadersToStrip, authHeaderRegexToStrip, maxMessageSize,
+                    bodySimilarityThreshold, bodyStripRegexes, replaceDynamicTokens,
+                    useZapUsers, policy);
         }
 
         return result;
@@ -98,7 +167,10 @@ public class AuthorizationTester {
             boolean useAndLogic,
             List<String> authHeadersToStrip,
             List<String> authHeaderRegexToStrip,
-            int maxMessageSize) {
+            int maxMessageSize,
+            int bodySimilarityThreshold,
+            java.util.List<java.util.regex.Pattern> bodyStripRegexes,
+            RunPolicy policy) {
 
         try {
             HttpMessage unauthMsg =
@@ -110,14 +182,28 @@ public class AuthorizationTester {
                 return;
             }
 
+            if (policy != null && !policy.canSend()) {
+                result.setUnauthenticatedStatus(EnforcementStatus.SKIPPED);
+                return;
+            }
+            if (policy != null) {
+                policy.waitTurn();
+            }
             unauthMsg.setUserObject(REPLAY_MARKER);
-            sender.sendAndReceive(unauthMsg);
+            send(sender, unauthMsg);
+            if (policy != null) {
+                policy.recordResponse(unauthMsg);
+            }
 
-            EnforcementStatus status =
-                    EnforcementDetector.detect(original, unauthMsg, detectorRules, useAndLogic);
+            DetectionOutcome outcome =
+                    EnforcementDetector.evaluate(original, unauthMsg, detectorRules, useAndLogic,
+                            bodySimilarityThreshold, bodyStripRegexes);
+            EnforcementStatus status = outcome.getStatus();
 
             result.setUnauthenticatedMessage(unauthMsg);
             result.setUnauthenticatedStatus(status);
+            result.setUnauthenticatedConfidence(outcome.getConfidence());
+            result.setUnauthenticatedReasons(outcome.getReasonCodes());
 
             LOGGER.debug(
                     "Unauthenticated test for {} -> {}", result.getUrl(), status.getDisplayText());
@@ -136,13 +222,51 @@ public class AuthorizationTester {
             boolean useAndLogic,
             List<String> authHeadersToStrip,
             List<String> authHeaderRegexToStrip,
-            int maxMessageSize) {
+            int maxMessageSize,
+            int bodySimilarityThreshold,
+            java.util.List<java.util.regex.Pattern> bodyStripRegexes,
+            boolean replaceDynamicTokens,
+            boolean useZapUsers,
+            RunPolicy policy) {
 
         try {
+            if (policy != null && !policy.canSend()) {
+                result.addUserResult(new AuthorizationResult.UserTestResult(
+                        user.getUserName(), null, EnforcementStatus.SKIPPED));
+                return;
+            }
+            String host = original.getRequestHeader().getURI().getHost();
+            if (!user.bindToHost(host, trustedTarget.test(original))) {
+                AuthorizationResult.UserTestResult skipped =
+                        new AuthorizationResult.UserTestResult(
+                                user.getUserName(), null, EnforcementStatus.SKIPPED);
+                skipped.setReasonCodes("HOST_NOT_ALLOWED");
+                result.addUserResult(skipped);
+                return;
+            }
+            // Check session validity before testing
+            if (!SessionValidator.isValidSession(user, original)) {
+                LOGGER.debug("User '{}' session invalid, marking as INVALID_SESSION for {}",
+                        user.getUserName(), result.getUrl());
+                result.addUserResult(
+                        new AuthorizationResult.UserTestResult(
+                                user.getUserName(), null, EnforcementStatus.INVALID_SESSION));
+                return;
+            }
+
+            Map<String, String> tokenReplacements = Collections.emptyMap();
+            if (replaceDynamicTokens && DynamicTokenHelper.hasTokens(original)) {
+                tokenReplacements = SessionValidator.getUserTokens(user);
+            }
             HttpMessage userMsg =
                     RequestModifier.createUserRequest(
-                            original, user, user.getMatchReplaceRules(),
-                            authHeadersToStrip, authHeaderRegexToStrip, maxMessageSize);
+                            original,
+                            user,
+                            user.getMatchReplaceRules(),
+                            authHeadersToStrip,
+                            authHeaderRegexToStrip,
+                            maxMessageSize,
+                            tokenReplacements);
 
             if (userMsg == null) {
                 LOGGER.debug(
@@ -155,15 +279,53 @@ public class AuthorizationTester {
                 return;
             }
 
+            if (policy != null) {
+                policy.waitTurn();
+            }
             userMsg.setUserObject(REPLAY_MARKER);
-            sender.sendAndReceive(userMsg);
+            if (useZapUsers) {
+                org.zaproxy.zap.users.User zapUser = ZapUserResolver.findUser(user.getUserName());
+                if (zapUser != null) {
+                    userMsg.setRequestingUser(zapUser);
+                }
+            }
+            HttpSender userSender = sender;
+            if (userMsg.getRequestingUser() != null) {
+                // ZAP session management needs cookies for a ZAP user.
+                userSender = new HttpSender(HttpSender.MANUAL_REQUEST_INITIATOR);
+            }
+            send(userSender, userMsg);
+            if (policy != null) {
+                policy.recordResponse(userMsg);
+            }
 
             List<EnforcementDetectorRule> rules = user.getDetectorRules();
-            EnforcementStatus status =
-                    EnforcementDetector.detect(original, userMsg, rules, useAndLogic);
+            DetectionOutcome outcome =
+                    EnforcementDetector.evaluate(original, userMsg, rules, useAndLogic,
+                            bodySimilarityThreshold, bodyStripRegexes);
+            EnforcementStatus status = outcome.getStatus();
+            String reasons = outcome.getReasonCodes();
+            DetectionOutcome.Confidence confidence = outcome.getConfidence();
+            // The server can reject the old CSRF token. That is not an authorization check.
+            if (status == EnforcementStatus.ENFORCED
+                    && tokenReplacements.isEmpty()
+                    && isUnreplacedTokenCase(original, userMsg)) {
+                status = EnforcementStatus.UNDETERMINED;
+                confidence = DetectionOutcome.Confidence.LOW;
+                reasons = "CSRF_TOKEN_NOT_REPLACED";
+            }
 
-            result.addUserResult(
-                    new AuthorizationResult.UserTestResult(user.getUserName(), userMsg, status));
+            int responseLength =
+                    userMsg.getResponseBody() != null ? userMsg.getResponseBody().length() : 0;
+            int statusCode =
+                    userMsg.getResponseHeader() != null
+                            ? userMsg.getResponseHeader().getStatusCode()
+                            : 0;
+            AuthorizationResult.UserTestResult utr = new AuthorizationResult.UserTestResult(
+                    user.getUserName(), userMsg, status, responseLength, statusCode);
+            utr.setConfidence(confidence);
+            utr.setReasonCodes(reasons);
+            result.addUserResult(utr);
 
             LOGGER.debug(
                     "User '{}' test for {} -> {}",
@@ -181,5 +343,15 @@ public class AuthorizationTester {
                     new AuthorizationResult.UserTestResult(
                             user.getUserName(), null, EnforcementStatus.UNDETERMINED));
         }
+    }
+
+    // True for a failed state-changing replay that still carried the token of the original user.
+    static boolean isUnreplacedTokenCase(HttpMessage original, HttpMessage replay) {
+        String method = original.getRequestHeader().getMethod().toUpperCase(java.util.Locale.ROOT);
+        if ("GET".equals(method) || "HEAD".equals(method) || "OPTIONS".equals(method)) {
+            return false;
+        }
+        int code = replay.getResponseHeader().getStatusCode();
+        return (code < 200 || code >= 300) && DynamicTokenHelper.hasTokens(original);
     }
 }

@@ -23,10 +23,10 @@ import org.apache.logging.log4j.Logger;
 import org.parosproxy.paros.model.Model;
 import org.parosproxy.paros.model.Session;
 import org.parosproxy.paros.network.HttpMessage;
+import org.zaproxy.zap.model.Context;
 
 /**
- * Utility class for ZAP context and scope operations using reflection.
- * Provides methods to check if messages are within scope.
+ * Utility class for ZAP context and scope operations.
  */
 public class ScopeUtils {
 
@@ -36,12 +36,7 @@ public class ScopeUtils {
         // Utility class
     }
 
-    /**
-     * Checks if an HTTP message is within the current ZAP scope/context.
-     *
-     * @param msg The HTTP message to check.
-     * @return true if the message is in scope, false otherwise.
-     */
+    /** Checks if an HTTP message is within the current ZAP scope/context. */
     public static boolean isInScope(HttpMessage msg) {
         if (msg == null || msg.getRequestHeader() == null) {
             return false;
@@ -56,12 +51,7 @@ public class ScopeUtils {
         }
     }
 
-    /**
-     * Checks if a URL is within scope.
-     *
-     * @param url The URL to check.
-     * @return true if in scope, false otherwise.
-     */
+    /** Checks if a URL is within scope. Fails closed when scope cannot be determined. */
     public static boolean isInScope(String url) {
         if (url == null || url.isEmpty()) {
             return false;
@@ -70,32 +60,65 @@ public class ScopeUtils {
         try {
             Model model = Model.getSingleton();
             if (model == null) {
-                LOGGER.warn("ZAP Model not available — cannot check scope. Defaulting to in-scope.");
-                return true;
+                LOGGER.warn("ZAP Model not available — treating URL as out of scope");
+                return false;
             }
             Session session = model.getSession();
             if (session == null) {
-                LOGGER.warn("ZAP Session not available — cannot check scope. Defaulting to in-scope.");
-                return true;
+                LOGGER.warn("ZAP Session not available — treating URL as out of scope");
+                return false;
             }
             return session.isInScope(url);
         } catch (Exception e) {
-            LOGGER.warn("Scope check failed for {} — defaulting to in-scope: {}", url, e.getMessage());
-            return true;
+            LOGGER.warn("Scope check failed for {} — treating as out of scope: {}", url, e.getMessage());
+            return false;
         }
     }
 
-    /**
-     * Checks if any contexts are configured in the session.
-     *
-     * @return true if contexts exist, false otherwise.
-     */
+    /** Returns true if ZAP has any scope patterns or contexts configured. */
+    public static boolean hasScope() {
+        try {
+            Model model = Model.getSingleton();
+            if (model == null) {
+                return false;
+            }
+            Session session = model.getSession();
+            if (session == null) {
+                return false;
+            }
+            Object hasPatterns = ReflectionUtils.invokeMethod(session, "hasInScopePatterns");
+            if (hasPatterns instanceof Boolean && (Boolean) hasPatterns) {
+                return true;
+            }
+            // A new session has a "Default Context" with no include rule. That is not a scope.
+            return hasIncludeScope(session.getContexts());
+        } catch (Exception e) {
+            LOGGER.debug("Failed to check scope: {}", e.getMessage());
+            return false;
+        }
+    }
+
+    /** True when a context in scope has at least one include rule. */
+    static boolean hasIncludeScope(List<Context> contexts) {
+        for (Context context : contexts) {
+            if (context.isInScope() && !context.getIncludeInContextRegexs().isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Checks if any contexts are configured in the session. */
     public static boolean hasContexts() {
         try {
             Model model = Model.getSingleton();
-            if (model == null) return false;
+            if (model == null) {
+                return false;
+            }
             Session session = model.getSession();
-            if (session == null) return false;
+            if (session == null) {
+                return false;
+            }
             Object contextsObj = ReflectionUtils.invokeMethod(session, "getContexts");
             if (contextsObj instanceof List<?>) {
                 return !((List<?>) contextsObj).isEmpty();
@@ -107,17 +130,17 @@ public class ScopeUtils {
         }
     }
 
-    /**
-     * Gets a description of the current scope configuration.
-     *
-     * @return Scope description string.
-     */
+    /** Gets a description of the current scope configuration. */
     public static String getScopeDescription() {
         try {
             Model model = Model.getSingleton();
-            if (model == null) return "Scope unavailable";
+            if (model == null) {
+                return "Scope unavailable";
+            }
             Session session = model.getSession();
-            if (session == null) return "Scope unavailable";
+            if (session == null) {
+                return "Scope unavailable";
+            }
 
             Object contextsObj = ReflectionUtils.invokeMethod(session, "getContexts");
             if (contextsObj instanceof List<?>) {
@@ -146,5 +169,4 @@ public class ScopeUtils {
             return "Scope unavailable";
         }
     }
-
 }

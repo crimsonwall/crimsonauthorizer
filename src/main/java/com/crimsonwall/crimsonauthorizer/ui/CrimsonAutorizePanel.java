@@ -18,20 +18,32 @@
 package com.crimsonwall.crimsonauthorizer.ui;
 
 import java.awt.BorderLayout;
-import java.awt.Component;
+import java.awt.CardLayout;
+import java.awt.Color;
+import java.awt.Font;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
 import java.awt.Insets;
 import java.awt.event.ActionEvent;
 import java.awt.event.ActionListener;
 import java.awt.event.KeyEvent;
+import java.awt.event.InputEvent;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
+import java.io.File;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
+import javax.swing.AbstractAction;
+import javax.swing.KeyStroke;
+import javax.swing.JCheckBox;
 import javax.swing.JComponent;
+import javax.swing.JComboBox;
+import javax.swing.JFileChooser;
 import javax.swing.JLabel;
 import javax.swing.JMenuItem;
 import javax.swing.JOptionPane;
@@ -41,10 +53,17 @@ import javax.swing.JScrollPane;
 import javax.swing.JSplitPane;
 import javax.swing.JTabbedPane;
 import javax.swing.JTable;
+import javax.swing.JTextField;
 import javax.swing.JToggleButton;
 import javax.swing.JToolBar;
 import javax.swing.ListSelectionModel;
+import javax.swing.RowFilter;
 import javax.swing.SwingUtilities;
+import javax.swing.SwingWorker;
+import javax.swing.UIManager;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
+import javax.swing.table.TableRowSorter;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.parosproxy.paros.Constant;
@@ -52,8 +71,13 @@ import org.parosproxy.paros.extension.AbstractPanel;
 import org.parosproxy.paros.network.HttpMessage;
 import com.crimsonwall.crimsonauthorizer.AuthCredentials;
 import com.crimsonwall.crimsonauthorizer.AuthorizationResult;
+import com.crimsonwall.crimsonauthorizer.AuthorizationResult.ReviewVerdict;
+import com.crimsonwall.crimsonauthorizer.EnforcementStatus;
 import com.crimsonwall.crimsonauthorizer.ExtensionCrimsonAutorize;
 import com.crimsonwall.crimsonauthorizer.ResultsExportService;
+import com.crimsonwall.crimsonauthorizer.ResultsPersistenceService;
+import com.crimsonwall.crimsonauthorizer.ScopeUtils;
+import com.crimsonwall.crimsonauthorizer.SessionValidator;
 
 /** Main UI panel for Crimson Authorizer authorization test results. */
 public final class CrimsonAutorizePanel extends AbstractPanel {
@@ -67,15 +91,30 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
     private JToggleButton startStopButton;
     private JButton clearButton;
     private JButton exportButton;
+    private JButton fullTestButton;
     private JLabel statusLabel;
+
+    // Filter components
+    private JTextField filterSearchField;
+    private JComboBox<String> filterStatusCombo;
+    private JCheckBox inScopeOnlyCheckBox;
+    private JCheckBox autoScrollCheckBox;
+    private JCheckBox groupByEndpointCheckBox;
+    private JLabel filterSummaryLabel;
+    private JLabel emptyLabel;
+    private JPanel resultsCards;
+    private JPanel emptyButtonsPanel;
+    private JLabel stateLabel;
 
     // Message viewer components
     private HttpMessageViewer originalViewer;
     private HttpMessageViewer unauthenticatedViewer;
-    private final transient java.util.Map<String, HttpMessageViewer> userViewers = new java.util.LinkedHashMap<>();
+    private final transient Map<String, HttpMessageViewer> userViewers = new java.util.LinkedHashMap<>();
     private JTabbedPane mainTabs;
     private DnDTabbedPane messageViewersTabs;
     private ConfigurationPanel configurationPanel;
+    private SettingsPanel settingsPanel;
+    private CoveragePanel coveragePanel;
     private JPopupMenu tablePopupMenu;
 
     // Store the current result for popup menu access
@@ -84,6 +123,7 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
     // Auto-scroll state
     private boolean autoScrollEnabled = true;
     private boolean programmaticSelectionChange = false;
+    private boolean testingConsentGiven = false;
 
     public CrimsonAutorizePanel(ExtensionCrimsonAutorize extension) {
         this.extension = extension;
@@ -99,7 +139,6 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
 
         // Results tab
         JPanel resultsTab = new JPanel(new BorderLayout());
-        resultsTab.add(createToolbar(), BorderLayout.NORTH);
 
         JSplitPane mainSplit = new JSplitPane(JSplitPane.VERTICAL_SPLIT);
         mainSplit.setDividerLocation(300);
@@ -108,25 +147,46 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
         mainSplit.setBottomComponent(createMessageViewers());
         resultsTab.add(mainSplit, BorderLayout.CENTER);
 
-        // Initialize user tabs after message viewers are created
         rebuildUserTabs();
 
         resultsTab.add(createStatusBar(), BorderLayout.SOUTH);
 
-        mainTabs.addTab("Results", resultsTab);
+        mainTabs.addTab(Constant.messages.getString("crimsonautorize.tab.results"), resultsTab);
 
         configurationPanel = new ConfigurationPanel(extension.getOptions(), this::refreshTableColumns,
                 extension::renameUser);
-        mainTabs.addTab("Users", configurationPanel);
+        mainTabs.addTab(Constant.messages.getString("crimsonautorize.tab.users"), configurationPanel);
 
+        settingsPanel = new SettingsPanel(extension);
+        mainTabs.addTab(Constant.messages.getString("crimsonautorize.tab.configuration"), settingsPanel);
+        coveragePanel = new CoveragePanel(extension);
+        mainTabs.addTab(Constant.messages.getString("crimsonautorize.tab.coverage"), coveragePanel);
+        mainTabs.addChangeListener(e -> {
+            if (mainTabs.getSelectedComponent() == settingsPanel) {
+                settingsPanel.refreshInfo();
+            } else if (mainTabs.getSelectedComponent() == coveragePanel) {
+                coveragePanel.refresh();
+            }
+        });
+
+        add(createToolbar(), BorderLayout.NORTH);
         add(mainTabs, BorderLayout.CENTER);
+    }
+
+    /** Switches to the Users tab. */
+    public void selectUsersTab() {
+        mainTabs.setSelectedComponent(configurationPanel);
+    }
+
+    /** Switches to the Settings tab. */
+    public void selectSettingsTab() {
+        mainTabs.setSelectedComponent(settingsPanel);
     }
 
     private JPanel createToolbar() {
         JPanel toolbar = new JPanel(new BorderLayout());
         toolbar.setBorder(BorderFactory.createEmptyBorder(2, 2, 2, 4));
 
-        // Action buttons grouped in a JToolBar for native separator support
         JToolBar actionsBar = new JToolBar();
         actionsBar.setFloatable(false);
 
@@ -153,13 +213,36 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
         exportButton.addActionListener(new ExportListener());
         actionsBar.add(exportButton);
 
-        toolbar.add(actionsBar, BorderLayout.CENTER);
+        JButton saveResultsButton = new JButton(
+                Constant.messages.getString("crimsonautorize.button.saveResults"));
+        saveResultsButton.setToolTipText(
+                Constant.messages.getString("crimsonautorize.tooltip.saveResults"));
+        saveResultsButton.addActionListener(e -> saveResultsToFile());
+        actionsBar.add(saveResultsButton);
 
+        JButton loadResultsButton = new JButton(
+                Constant.messages.getString("crimsonautorize.button.loadResults"));
+        loadResultsButton.setToolTipText(
+                Constant.messages.getString("crimsonautorize.tooltip.loadResults"));
+        loadResultsButton.addActionListener(e -> loadResultsFromFile());
+        actionsBar.add(loadResultsButton);
+
+        fullTestButton = new JButton(Constant.messages.getString("crimsonautorize.fulltest.button"));
+        fullTestButton.setToolTipText(Constant.messages.getString("crimsonautorize.fulltest.tooltip.open"));
+        fullTestButton.addActionListener(e -> {
+            mainTabs.setSelectedComponent(settingsPanel);
+            settingsPanel.refreshInfo();
+        });
+        actionsBar.add(fullTestButton);
+
+        toolbar.add(actionsBar, BorderLayout.CENTER);
         return toolbar;
     }
 
     private JPanel createResultsPanel() {
         JPanel panel = new JPanel(new BorderLayout());
+
+        panel.add(createFilterPanel(), BorderLayout.NORTH);
 
         tableModel = new ResultsTableModel();
         resultsTable = new JTable(tableModel);
@@ -176,15 +259,314 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
                         });
 
         addTablePopupMenu();
+        configureColumnWidths();
+        resultsTable.setToolTipText(Constant.messages.getString("crimsonautorize.results.table.tooltip"));
+        resultsTable.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mouseClicked(MouseEvent e) {
+                if (e.getClickCount() == 2 && resultsTable.rowAtPoint(e.getPoint()) >= 0) {
+                    int row = resultsTable.rowAtPoint(e.getPoint());
+                    int modelRow = resultsTable.convertRowIndexToModel(row);
+                    AuthorizationResult result = tableModel.getResultAt(modelRow);
+                    if (result == null) {
+                        return;
+                    }
+                    int viewCol = resultsTable.columnAtPoint(e.getPoint());
+                    int modelCol = viewCol >= 0 ? resultsTable.convertColumnIndexToModel(viewCol) : -1;
+                    if (modelCol == 7 || modelCol == 8) {
+                        editReview(result);
+                        return;
+                    }
+                    String userName = modelCol >= 0 ? tableModel.getUserNameForColumn(modelCol) : null;
+                    HttpMessage msg = result.getOriginalMessage();
+                    if (userName != null) {
+                        AuthorizationResult.UserTestResult ur = result.getUserResults().get(userName);
+                        if (ur != null && ur.getModifiedMessage() != null) {
+                            msg = ur.getModifiedMessage();
+                        }
+                    }
+                    sendToRequestTab(msg);
+                }
+            }
+        });
 
-        resultsTable.getColumnModel().getColumn(0).setPreferredWidth(30);
-        resultsTable.getColumnModel().getColumn(1).setPreferredWidth(45);
-        resultsTable.getColumnModel().getColumn(2).setPreferredWidth(400);
+        CardLayout cardLayout = new CardLayout();
+        resultsCards = new JPanel(cardLayout);
+        JPanel emptyPanel = new JPanel(new GridBagLayout());
+        GridBagConstraints egbc = new GridBagConstraints();
+        egbc.gridx = 0;
+        egbc.gridy = 0;
+        egbc.insets = new Insets(10, 10, 10, 10);
+        egbc.anchor = GridBagConstraints.CENTER;
+        emptyLabel = new JLabel("", javax.swing.SwingConstants.CENTER);
+        emptyLabel.setVerticalAlignment(javax.swing.SwingConstants.CENTER);
+        emptyLabel.setBorder(BorderFactory.createEmptyBorder(20, 30, 10, 30));
+        emptyLabel.setForeground(UIManager.getColor("Label.disabledForeground"));
+        emptyLabel.setFont(emptyLabel.getFont().deriveFont(Font.PLAIN, 13f));
+        emptyPanel.add(emptyLabel, egbc);
 
-        JScrollPane scrollPane = new JScrollPane(resultsTable);
-        panel.add(scrollPane, BorderLayout.CENTER);
+        JPanel emptyButtons = new JPanel(new java.awt.FlowLayout(java.awt.FlowLayout.CENTER, 8, 0));
+        JButton emptyAddUser = new JButton(
+                Constant.messages.getString("crimsonautorize.results.empty.addUser"));
+        emptyAddUser.addActionListener(e -> {
+            selectUsersTab();
+            configurationPanel.getUserPanel().addUser();
+        });
+        JButton emptySettings = new JButton(
+                Constant.messages.getString("crimsonautorize.results.empty.openSettings"));
+        emptySettings.addActionListener(e -> selectSettingsTab());
+        emptyButtonsPanel = emptyButtons;
+        emptyButtons.add(emptyAddUser);
+        emptyButtons.add(emptySettings);
+        egbc.gridy = 1;
+        emptyPanel.add(emptyButtons, egbc);
+        resultsCards.add(emptyPanel, "empty");
+        resultsCards.add(new JScrollPane(resultsTable), "table");
+        panel.add(resultsCards, BorderLayout.CENTER);
+        updateEmptyState();
+
+        // Ctrl+F focuses the filter search field
+        getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT).put(
+                KeyStroke.getKeyStroke(KeyEvent.VK_F, InputEvent.CTRL_DOWN_MASK), "focusFilter");
+        getActionMap().put("focusFilter", new AbstractAction() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                mainTabs.setSelectedIndex(0);
+                filterSearchField.requestFocusInWindow();
+                filterSearchField.selectAll();
+            }
+        });
 
         return panel;
+    }
+
+    private void updateEmptyState() {
+        if (resultsCards == null || emptyLabel == null) {
+            return;
+        }
+        CardLayout layout = (CardLayout) resultsCards.getLayout();
+        if (tableModel.getRowCount() == 0) {
+            emptyLabel.setText("<html><div style='text-align:center;'>"
+                    + "<b>" + Constant.messages.getString("crimsonautorize.results.empty.title") + "</b><br><br>"
+                    + Constant.messages.getString("crimsonautorize.results.empty.message")
+                    + "</div></html>");
+            if (emptyButtonsPanel != null) {
+                emptyButtonsPanel.setVisible(true);
+            }
+            layout.show(resultsCards, "empty");
+        } else if (resultsTable.getRowCount() == 0) {
+            emptyLabel.setText(Constant.messages.getString("crimsonautorize.results.nomatch"));
+            if (emptyButtonsPanel != null) {
+                emptyButtonsPanel.setVisible(false);
+            }
+            layout.show(resultsCards, "empty");
+        } else {
+            layout.show(resultsCards, "table");
+        }
+    }
+
+    private void configureColumnWidths() {
+        if (resultsTable == null || resultsTable.getColumnCount() < 6) {
+            return;
+        }
+        resultsTable.getColumnModel().getColumn(0).setPreferredWidth(35);
+        resultsTable.getColumnModel().getColumn(1).setPreferredWidth(60);
+        resultsTable.getColumnModel().getColumn(2).setPreferredWidth(60);
+        resultsTable.getColumnModel().getColumn(3).setPreferredWidth(320);
+        resultsTable.getColumnModel().getColumn(4).setPreferredWidth(70);
+        resultsTable.getColumnModel().getColumn(5).setPreferredWidth(70);
+        resultsTable.getColumnModel().getColumn(6).setPreferredWidth(50);
+        resultsTable.getColumnModel().getColumn(7).setPreferredWidth(100);
+        resultsTable.getColumnModel().getColumn(8).setPreferredWidth(140);
+    }
+
+    private JPanel createFilterPanel() {
+        JPanel filterPanel = new JPanel(new BorderLayout());
+        filterPanel.setBorder(BorderFactory.createEmptyBorder(5, 5, 5, 5));
+
+        JPanel filters = new JPanel(new GridBagLayout());
+        GridBagConstraints gbc = new GridBagConstraints();
+        gbc.insets = new Insets(0, 0, 0, 5);
+        gbc.anchor = GridBagConstraints.WEST;
+        gbc.fill = GridBagConstraints.HORIZONTAL;
+
+        gbc.gridx = 0;
+        gbc.gridy = 0;
+        filters.add(new JLabel(Constant.messages.getString("crimsonautorize.filter.status")), gbc);
+
+        gbc.gridx = 1;
+        gbc.weightx = 0;
+        List<String> statusOptions = new ArrayList<>();
+        statusOptions.add(Constant.messages.getString("crimsonautorize.filter.all"));
+        for (EnforcementStatus status : EnforcementStatus.values()) {
+            statusOptions.add(status.getDisplayText());
+        }
+        filterStatusCombo = new JComboBox<>(statusOptions.toArray(new String[0]));
+        filterStatusCombo.setSelectedIndex(0);
+        filterStatusCombo.setToolTipText(
+                Constant.messages.getString("crimsonautorize.filter.status.tooltip"));
+        filterStatusCombo.addActionListener(e -> applyFilter());
+        filters.add(filterStatusCombo, gbc);
+
+        gbc.gridx = 2;
+        gbc.weightx = 0;
+        inScopeOnlyCheckBox = new JCheckBox(
+                Constant.messages.getString("crimsonautorize.scope.filter.inscope"));
+        inScopeOnlyCheckBox.setToolTipText(
+                Constant.messages.getString("crimsonautorize.scope.filter.tooltip"));
+        inScopeOnlyCheckBox.addActionListener(e -> applyFilter());
+        filters.add(inScopeOnlyCheckBox, gbc);
+
+        gbc.gridx = 3;
+        gbc.weightx = 0;
+        filters.add(new JLabel(Constant.messages.getString("crimsonautorize.filter.search")), gbc);
+
+        gbc.gridx = 4;
+        gbc.weightx = 1;
+        filterSearchField = new JTextField();
+        filterSearchField.putClientProperty(
+                "JTextField.placeholderText",
+                Constant.messages.getString("crimsonautorize.filter.search.placeholder"));
+        filterSearchField.setToolTipText(
+                Constant.messages.getString("crimsonautorize.filter.search.tooltip"));
+        filterSearchField.getDocument().addDocumentListener(new DocumentListener() {
+            @Override
+            public void insertUpdate(DocumentEvent e) {
+                applyFilter();
+            }
+
+            @Override
+            public void removeUpdate(DocumentEvent e) {
+                applyFilter();
+            }
+
+            @Override
+            public void changedUpdate(DocumentEvent e) {
+                applyFilter();
+            }
+        });
+        filters.add(filterSearchField, gbc);
+
+        gbc.gridx = 5;
+        gbc.weightx = 0;
+        autoScrollCheckBox = new JCheckBox(
+                Constant.messages.getString("crimsonautorize.filter.follow"), true);
+        autoScrollCheckBox.setToolTipText(
+                Constant.messages.getString("crimsonautorize.filter.follow.tooltip"));
+        autoScrollCheckBox.addActionListener(e -> autoScrollEnabled = autoScrollCheckBox.isSelected());
+        filters.add(autoScrollCheckBox, gbc);
+
+        gbc.gridx = 6;
+        gbc.weightx = 0;
+        groupByEndpointCheckBox = new JCheckBox(
+                Constant.messages.getString("crimsonautorize.filter.groupByEndpoint"), false);
+        groupByEndpointCheckBox.setToolTipText(
+                Constant.messages.getString("crimsonautorize.filter.groupByEndpoint.tooltip"));
+        groupByEndpointCheckBox.addActionListener(e -> {
+            tableModel.setGroupByEndpoint(groupByEndpointCheckBox.isSelected());
+            applyFilter();
+            updateFilterSummary();
+            updateEmptyState();
+        });
+        filters.add(groupByEndpointCheckBox, gbc);
+
+        gbc.gridx = 7;
+        gbc.weightx = 0;
+        JButton clearFiltersButton = new JButton(
+                Constant.messages.getString("crimsonautorize.filter.clear"));
+        clearFiltersButton.addActionListener(e -> {
+            filterStatusCombo.setSelectedIndex(0);
+            filterSearchField.setText("");
+            inScopeOnlyCheckBox.setSelected(false);
+            if (groupByEndpointCheckBox != null) {
+                groupByEndpointCheckBox.setSelected(false);
+                tableModel.setGroupByEndpoint(false);
+            }
+            applyFilter();
+        });
+        filters.add(clearFiltersButton, gbc);
+
+        filterPanel.add(filters, BorderLayout.CENTER);
+        filterSummaryLabel = new JLabel(" ");
+        filterSummaryLabel.setBorder(BorderFactory.createEmptyBorder(3, 5, 0, 5));
+        filterPanel.add(filterSummaryLabel, BorderLayout.SOUTH);
+        return filterPanel;
+    }
+
+    private void applyFilter() {
+        String searchText = filterSearchField.getText().trim().toLowerCase();
+        String selectedStatus = (String) filterStatusCombo.getSelectedItem();
+        if (selectedStatus == null) {
+            selectedStatus = Constant.messages.getString("crimsonautorize.filter.all");
+        }
+        final String finalStatus = selectedStatus;
+        final boolean inScopeOnly = inScopeOnlyCheckBox.isSelected();
+
+        RowFilter<ResultsTableModel, Integer> rowFilter = new RowFilter<ResultsTableModel, Integer>() {
+            @Override
+            public boolean include(RowFilter.Entry<? extends ResultsTableModel, ? extends Integer> entry) {
+                if (entry == null) {
+                    return true;
+                }
+                ResultsTableModel model = entry.getModel();
+                int modelRow = entry.getIdentifier();
+                AuthorizationResult result = model.getResultAt(modelRow);
+                if (result == null) {
+                    return true;
+                }
+
+                EnforcementStatus worstStatus = result.getWorstStatus();
+                if (!finalStatus.equals(Constant.messages.getString("crimsonautorize.filter.all"))
+                        && !worstStatus.getDisplayText().equals(finalStatus)) {
+                    return false;
+                }
+
+                if (inScopeOnly && !ScopeUtils.isInScope(result.getUrl())) {
+                    return false;
+                }
+
+                if (!searchText.isEmpty()) {
+                    StringBuilder haystack = new StringBuilder();
+                    haystack.append(result.getMethod()).append(' ')
+                            .append(result.getUrl()).append(' ')
+                            .append(worstStatus.getDisplayText());
+                    if (result.getUnauthenticatedStatus() != null) {
+                        haystack.append(' ').append(result.getUnauthenticatedStatus().getDisplayText());
+                    }
+                    for (AuthorizationResult.UserTestResult ur : result.getUserResults().values()) {
+                        haystack.append(' ').append(ur.getStatus().getDisplayText());
+                    }
+                    if (!haystack.toString().toLowerCase().contains(searchText)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        };
+
+        try {
+            @SuppressWarnings("unchecked")
+            TableRowSorter<ResultsTableModel> sorter =
+                    (TableRowSorter<ResultsTableModel>) resultsTable.getRowSorter();
+            if (sorter != null) {
+                sorter.setRowFilter(rowFilter);
+            }
+        } catch (Exception e) {
+            LOGGER.error("Error applying filter", e);
+        }
+        updateFilterSummary();
+        updateEmptyState();
+    }
+
+    private void updateFilterSummary() {
+        if (filterSummaryLabel != null && tableModel != null && resultsTable != null) {
+            filterSummaryLabel.setText(Constant.messages.getString(
+                    "crimsonautorize.filter.showing",
+                    String.valueOf(resultsTable.getRowCount()),
+                    String.valueOf(tableModel.getRowCount())));
+        }
     }
 
     private void addTablePopupMenu() {
@@ -202,10 +584,9 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
             }
 
             private void showPopupIfNeeded(MouseEvent e) {
-                if (!e.isPopupTrigger()) {
-                    return;
+                if (e.isPopupTrigger()) {
+                    showTablePopupMenu(e);
                 }
-                showTablePopupMenu(e);
             }
         });
     }
@@ -215,16 +596,12 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
         panel.setBorder(BorderFactory.createEmptyBorder(4, 4, 4, 4));
 
         messageViewersTabs = new DnDTabbedPane();
-
-        // Enable tab dragging/reordering
         messageViewersTabs.setTabLayoutPolicy(JTabbedPane.SCROLL_TAB_LAYOUT);
 
-        // Original tab (always first)
         JPanel originalPanel = new JPanel(new BorderLayout());
         originalViewer = new HttpMessageViewer();
         originalPanel.add(originalViewer, BorderLayout.CENTER);
 
-        // Add popup menu to original viewer
         originalViewer.addPopupMenu(
                 Constant.messages.getString("crimsonautorize.menu.sendOriginal"),
                 () -> currentResult != null ? currentResult.getOriginalMessage() : null,
@@ -235,60 +612,86 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
                 Constant.messages.getString("crimsonautorize.label.original"),
                 originalPanel);
 
-        // Unauthenticated tab (second, only if enabled in options)
-        if (extension.getOptions().isTestUnauthenticated()) {
-            JPanel unauthenticatedPanel = new JPanel(new BorderLayout());
-            unauthenticatedViewer = new HttpMessageViewer();
-            unauthenticatedPanel.add(unauthenticatedViewer, BorderLayout.CENTER);
-
-            // Add popup menu to unauthenticated viewer
-            unauthenticatedViewer.addPopupMenu(
-                    Constant.messages.getString("crimsonautorize.menu.sendUnauth"),
-                    () -> currentResult != null ? currentResult.getUnauthenticatedMessage() : null,
-                    Constant.messages.getString("crimsonautorize.menu.copyUrl"),
-                    () -> getUrlFromMessage(currentResult != null ? currentResult.getUnauthenticatedMessage() : null));
-
-            messageViewersTabs.addTab(
-                    Constant.messages.getString("crimsonautorize.label.unauthenticated"),
-                    unauthenticatedPanel);
-        }
-
         panel.add(messageViewersTabs, BorderLayout.CENTER);
-
         return panel;
     }
 
     private JPanel createStatusBar() {
         JPanel panel = new JPanel(new BorderLayout());
-        statusLabel = new JLabel(Constant.messages.getString("crimsonautorize.status.ready"));
+        statusLabel = new JLabel();
         statusLabel.setBorder(BorderFactory.createEmptyBorder(2, 5, 2, 5));
         panel.add(statusLabel, BorderLayout.WEST);
+        stateLabel = new JLabel();
+        stateLabel.setBorder(BorderFactory.createEmptyBorder(2, 8, 2, 8));
+        stateLabel.setFont(stateLabel.getFont().deriveFont(Font.BOLD));
+        panel.add(stateLabel, BorderLayout.EAST);
+        updateStatus();
+        updateFilterSummary();
         return panel;
     }
 
     /** Add a new result to the table. Called from the EDT. */
     public void addResult(AuthorizationResult result) {
+        // The grouped view reloads all rows, so remember the row that the user reads.
+        int selectedRow = resultsTable.getSelectedRow();
+        AuthorizationResult selected =
+                selectedRow < 0
+                        ? null
+                        : tableModel.getResultAt(resultsTable.convertRowIndexToModel(selectedRow));
         tableModel.addResult(result);
+        if (!autoScrollEnabled && selected != null && resultsTable.getSelectedRow() < 0) {
+            for (int row = 0; row < tableModel.getRowCount(); row++) {
+                if (tableModel.getResultAt(row).getId() == selected.getId()) {
+                    int viewRow = resultsTable.convertRowIndexToView(row);
+                    if (viewRow >= 0) {
+                        programmaticSelectionChange = true;
+                        resultsTable.setRowSelectionInterval(viewRow, viewRow);
+                        programmaticSelectionChange = false;
+                        handleSelectionChange();
+                    }
+                    break;
+                }
+            }
+        }
         updateStatus();
         clearButton.setEnabled(true);
         exportButton.setEnabled(true);
+        updateFilterSummary();
+        updateEmptyState();
 
         if (autoScrollEnabled) {
-            int lastRow = resultsTable.getRowCount() - 1;
-            programmaticSelectionChange = true;
-            resultsTable.setRowSelectionInterval(lastRow, lastRow);
-            resultsTable.scrollRectToVisible(resultsTable.getCellRect(lastRow, 0, true));
-            programmaticSelectionChange = false;
+            int lastModelRow = tableModel.getRowCount() - 1;
+            TableRowSorter<?> sorter = (TableRowSorter<?>) resultsTable.getRowSorter();
+            int lastViewRow = sorter != null ? sorter.convertRowIndexToView(lastModelRow) : lastModelRow;
+            if (lastViewRow >= 0) {
+                programmaticSelectionChange = true;
+                resultsTable.setRowSelectionInterval(lastViewRow, lastViewRow);
+                resultsTable.scrollRectToVisible(resultsTable.getCellRect(lastViewRow, 0, true));
+                programmaticSelectionChange = false;
+            }
         }
     }
 
-    /**
-     * Handles table selection changes to manage auto-scroll behavior.
-     * Auto-scroll is enabled when the last row is selected, disabled otherwise.
-     * Programmatic selection changes (from addResult) don't affect auto-scroll state.
-     */
+    /** Updates an existing result in the table. Called from the EDT after re-testing. */
+    public void updateResult(AuthorizationResult result) {
+        tableModel.updateResult(result);
+        updateStatus();
+        updateFilterSummary();
+        updateEmptyState();
+        if (coveragePanel != null) coveragePanel.refresh();
+
+        int selectedRow = resultsTable.getSelectedRow();
+        if (selectedRow >= 0) {
+            int modelRow = resultsTable.convertRowIndexToModel(selectedRow);
+            AuthorizationResult selected = tableModel.getResultAt(modelRow);
+            if (selected != null && selected.getId() == result.getId()) {
+                currentResult = result;
+                updateMessageViewers();
+            }
+        }
+    }
+
     private void handleSelectionChange() {
-        // Ignore programmatic selection changes from addResult
         if (programmaticSelectionChange) {
             updateMessageViewers();
             return;
@@ -296,29 +699,22 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
 
         int selectedRow = resultsTable.getSelectedRow();
         int rowCount = resultsTable.getRowCount();
-
         if (selectedRow >= 0 && rowCount > 0) {
-            // Check if the selected row is the last row
-            boolean isLastRow = (selectedRow == rowCount - 1);
-
-            // Enable auto-scroll only when user selects the last row
-            autoScrollEnabled = isLastRow;
-
-            LOGGER.debug("Selection changed to row {} of {}. Auto-scroll: {}",
-                    selectedRow, rowCount - 1, autoScrollEnabled);
+            autoScrollEnabled = (selectedRow == rowCount - 1);
+            if (autoScrollCheckBox != null && autoScrollCheckBox.isSelected() != autoScrollEnabled) {
+                autoScrollCheckBox.setSelected(autoScrollEnabled);
+            }
         }
-
         updateMessageViewers();
     }
 
     /** Called by the Clear button — shows confirmation dialog, then clears if confirmed. */
     public void clearResults() {
-        int confirm =
-                JOptionPane.showConfirmDialog(
-                        this,
-                        Constant.messages.getString("crimsonautorize.confirm.clear"),
-                        Constant.messages.getString("crimsonautorize.confirm.clear.title"),
-                        JOptionPane.YES_NO_OPTION);
+        int confirm = JOptionPane.showConfirmDialog(
+                this,
+                Constant.messages.getString("crimsonautorize.confirm.clear"),
+                Constant.messages.getString("crimsonautorize.confirm.clear.title"),
+                JOptionPane.YES_NO_OPTION);
         if (confirm == JOptionPane.YES_OPTION) {
             extension.clearResults();
         }
@@ -335,18 +731,81 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
         for (HttpMessageViewer viewer : userViewers.values()) {
             viewer.clear();
         }
+        currentResult = null;
         clearButton.setEnabled(false);
         exportButton.setEnabled(false);
+        autoScrollEnabled = true;
+        if (autoScrollCheckBox != null) {
+            autoScrollCheckBox.setSelected(true);
+        }
         updateStatus();
+        updateFilterSummary();
+        updateEmptyState();
+        if (coveragePanel != null) coveragePanel.refresh();
     }
 
-    /** Refresh table columns when users change. */
+    /** Refresh table columns when users/options change. */
     public void refreshTableColumns() {
+        SessionValidator.clearCache();
+        int selectedModelId = -1;
+        int selectedViewRow = resultsTable.getSelectedRow();
+        if (selectedViewRow >= 0) {
+            AuthorizationResult selected =
+                    tableModel.getResultAt(resultsTable.convertRowIndexToModel(selectedViewRow));
+            if (selected != null) {
+                selectedModelId = selected.getId();
+            }
+        }
+
         tableModel.setUsers(extension.getUsers());
         tableModel.setTestUnauthenticated(extension.getOptions().isTestUnauthenticated());
         tableModel.setMaxResults(extension.getOptions().getMaxResults());
+        configureColumnWidths();
         rebuildUserTabs();
         updateStartButtonState();
+        updateStatus();
+        applyFilter();
+        updateEmptyState();
+
+        if (selectedModelId >= 0) {
+            for (int i = 0; i < tableModel.getRowCount(); i++) {
+                AuthorizationResult r = tableModel.getResultAt(i);
+                if (r != null && r.getId() == selectedModelId) {
+                    int viewRow = resultsTable.convertRowIndexToView(i);
+                    if (viewRow >= 0) {
+                        programmaticSelectionChange = true;
+                        resultsTable.setRowSelectionInterval(viewRow, viewRow);
+                        programmaticSelectionChange = false;
+                    }
+                    currentResult = r;
+                    break;
+                }
+            }
+        }
+        updateMessageViewers();
+    }
+
+    /** Refreshes the Users tab table after API changes. */
+    public void refreshUsersTab() {
+        if (configurationPanel != null) {
+            configurationPanel.getUserPanel().setUsers(extension.getUsers());
+        }
+    }
+
+    /** Updates the Start/Stop button state when testing is started/stopped programmatically. */
+    public void setTestingActive(boolean active) {
+        if (startStopButton == null) {
+            return;
+        }
+        startStopButton.setSelected(active);
+        startStopButton.setText(Constant.messages.getString(
+                active ? "crimsonautorize.button.stop" : "crimsonautorize.button.start"));
+        startStopButton.setToolTipText(Constant.messages.getString(
+                active ? "crimsonautorize.tooltip.stopTesting" : "crimsonautorize.tooltip.startTesting"));
+        if (!active) {
+            updateStartButtonState();
+        }
+        updateStatus();
     }
 
     /** Enables or disables the Start button based on whether there is something to test. */
@@ -356,50 +815,68 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
         }
         boolean hasUsers = !extension.getUsers().isEmpty();
         boolean testUnauth = extension.getOptions().isTestUnauthenticated();
-        startStopButton.setEnabled(hasUsers || testUnauth);
+        boolean canStart = hasUsers || testUnauth;
+        startStopButton.setEnabled(canStart);
+        if (startStopButton != null) {
+            startStopButton.setToolTipText(Constant.messages.getString(canStart
+                    ? "crimsonautorize.tooltip.startTesting"
+                    : "crimsonautorize.tooltip.startDisabled"));
+        }
     }
 
-    /** Rebuilds the user tabs when the user list changes. */
+    /** Rebuilds the user tabs when the user list changes, preserving user tab order. */
     private void rebuildUserTabs() {
         if (messageViewersTabs == null) {
             return;
         }
 
-        // Remember the currently selected tab
         int selectedIndex = messageViewersTabs.getSelectedIndex();
+        List<String> previousOrder = new ArrayList<>();
+        int fixedTabs = extension.getOptions().isTestUnauthenticated() ? 2 : 1;
+        for (int i = fixedTabs; i < messageViewersTabs.getTabCount(); i++) {
+            previousOrder.add(messageViewersTabs.getTitleAt(i));
+        }
 
-        // Remove all tabs except Original (index 0)
         while (messageViewersTabs.getTabCount() > 1) {
             messageViewersTabs.remove(1);
         }
         userViewers.clear();
+        unauthenticatedViewer = null;
 
-        // Add Unauthenticated tab if enabled
-        boolean testUnauth = extension.getOptions().isTestUnauthenticated();
-        if (testUnauth) {
+        if (extension.getOptions().isTestUnauthenticated()) {
             JPanel unauthenticatedPanel = new JPanel(new BorderLayout());
             unauthenticatedViewer = new HttpMessageViewer();
             unauthenticatedPanel.add(unauthenticatedViewer, BorderLayout.CENTER);
-
-            // Add popup menu to unauthenticated viewer
             unauthenticatedViewer.addPopupMenu(
                     Constant.messages.getString("crimsonautorize.menu.sendUnauth"),
                     () -> currentResult != null ? currentResult.getUnauthenticatedMessage() : null,
                     Constant.messages.getString("crimsonautorize.menu.copyUrl"),
-                    () -> getUrlFromMessage(currentResult != null ? currentResult.getUnauthenticatedMessage() : null));
-
+                    () -> getUrlFromMessage(currentResult != null
+                            ? currentResult.getUnauthenticatedMessage()
+                            : null));
             messageViewersTabs.addTab(
                     Constant.messages.getString("crimsonautorize.label.unauthenticated"),
                     unauthenticatedPanel);
         }
 
-        // Add a tab for each user
         List<AuthCredentials> users = extension.getUsers();
-        if (users == null || users.isEmpty()) {
-            return;
+        List<AuthCredentials> orderedUsers = new ArrayList<>();
+        if (previousOrder != null) {
+            for (String name : previousOrder) {
+                for (AuthCredentials user : users) {
+                    if (user.getUserName().equals(name) && !orderedUsers.contains(user)) {
+                        orderedUsers.add(user);
+                    }
+                }
+            }
+        }
+        for (AuthCredentials user : users) {
+            if (!orderedUsers.contains(user)) {
+                orderedUsers.add(user);
+            }
         }
 
-        for (AuthCredentials user : users) {
+        for (AuthCredentials user : orderedUsers) {
             String userName = user.getUserName();
             if (userName == null || userName.trim().isEmpty()) {
                 continue;
@@ -408,7 +885,6 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
             HttpMessageViewer viewer = new HttpMessageViewer();
             userPanel.add(viewer, BorderLayout.CENTER);
 
-            // Add popup menu to user viewer
             final String finalUserName = userName;
             viewer.addPopupMenu(
                     Constant.messages.getString("crimsonautorize.menu.sendModified", userName),
@@ -420,15 +896,14 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
             messageViewersTabs.addTab(userName, userPanel);
         }
 
-        // Restore selection if possible, otherwise select Original
         if (selectedIndex >= 0 && selectedIndex < messageViewersTabs.getTabCount()) {
             messageViewersTabs.setSelectedIndex(selectedIndex);
         } else {
             messageViewersTabs.setSelectedIndex(0);
         }
+        updateMessageViewers();
     }
 
-    /** Gets the modified message for a specific user from the current result. */
     private HttpMessage getUserMessage(String userName) {
         if (currentResult == null) {
             return null;
@@ -437,14 +912,19 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
         return userResult != null ? userResult.getModifiedMessage() : null;
     }
 
-    /** Get the configuration panel. */
     public ConfigurationPanel getConfigurationPanel() {
         return configurationPanel;
     }
 
     private void updateMessageViewers() {
         int selectedRow = resultsTable.getSelectedRow();
-        if (selectedRow < 0) {
+        if (selectedRow >= 0) {
+            int modelRow = resultsTable.convertRowIndexToModel(selectedRow);
+            currentResult = tableModel.getResultAt(modelRow);
+        } else {
+            currentResult = null;
+        }
+        if (currentResult == null) {
             originalViewer.clear();
             if (unauthenticatedViewer != null) {
                 unauthenticatedViewer.clear();
@@ -452,43 +932,27 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
             for (HttpMessageViewer viewer : userViewers.values()) {
                 viewer.clear();
             }
-            currentResult = null;
             return;
         }
 
-        int modelRow = resultsTable.convertRowIndexToModel(selectedRow);
-        AuthorizationResult result = tableModel.getResultAt(modelRow);
-        if (result == null) {
-            currentResult = null;
-            return;
-        }
+        originalViewer.setMessage(currentResult.getOriginalMessage(), null);
 
-        // Store current result for popup menu access
-        currentResult = result;
-
-        // Populate original viewer (no diff base)
-        originalViewer.setMessage(result.getOriginalMessage(), null);
-
-        // Populate unauthenticated viewer (if it exists)
         if (unauthenticatedViewer != null) {
-            HttpMessage unauthMsg = result.getUnauthenticatedMessage();
+            HttpMessage unauthMsg = currentResult.getUnauthenticatedMessage();
             if (unauthMsg != null) {
-                // Pass the original message as the diff base so header changes are highlighted
-                unauthenticatedViewer.setMessage(unauthMsg, result.getOriginalMessage());
+                unauthenticatedViewer.setMessage(unauthMsg, currentResult.getOriginalMessage());
             } else {
                 unauthenticatedViewer.clear();
             }
         }
 
-        // Populate each user's viewer
-        for (java.util.Map.Entry<String, HttpMessageViewer> entry : userViewers.entrySet()) {
+        for (Map.Entry<String, HttpMessageViewer> entry : userViewers.entrySet()) {
             String userName = entry.getKey();
             HttpMessageViewer viewer = entry.getValue();
-            AuthorizationResult.UserTestResult userResult = result.getUserResults().get(userName);
-
+            AuthorizationResult.UserTestResult userResult =
+                    currentResult.getUserResults().get(userName);
             if (userResult != null && userResult.getModifiedMessage() != null) {
-                // Pass the original message as the diff base so header changes are highlighted
-                viewer.setMessage(userResult.getModifiedMessage(), result.getOriginalMessage());
+                viewer.setMessage(userResult.getModifiedMessage(), currentResult.getOriginalMessage());
             } else {
                 viewer.clear();
             }
@@ -508,21 +972,22 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
 
     private void showTablePopupMenu(MouseEvent e) {
         int row = resultsTable.rowAtPoint(e.getPoint());
-        if (row < 0) return;
-
+        if (row < 0) {
+            return;
+        }
         resultsTable.setRowSelectionInterval(row, row);
 
         int modelRow = resultsTable.convertRowIndexToModel(row);
         AuthorizationResult result = tableModel.getResultAt(modelRow);
-        if (result == null) return;
+        if (result == null) {
+            return;
+        }
+        currentResult = result;
 
-        // Resolve the model column under the pointer (accounts for column reordering).
         int viewCol = resultsTable.columnAtPoint(e.getPoint());
         int modelCol = viewCol >= 0 ? resultsTable.convertColumnIndexToModel(viewCol) : -1;
         String userNameAtColumn = modelCol >= 0 ? tableModel.getUserNameForColumn(modelCol) : null;
 
-        // If the pointer is over a named-user column and that user has a modified message,
-        // send the modified request; otherwise send the original.
         final HttpMessage messageToSend;
         if (userNameAtColumn != null) {
             AuthorizationResult.UserTestResult userResult =
@@ -533,18 +998,30 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
             messageToSend = result.getOriginalMessage();
         }
 
-        // Clear and rebuild the popup menu contents
         tablePopupMenu.removeAll();
 
-        JMenuItem sendToRequests = new JMenuItem(
-                Constant.messages.getString("crimsonautorize.menu.sendToRequests"));
-        sendToRequests.addActionListener(ev -> sendToRequestTab(messageToSend));
-        tablePopupMenu.add(sendToRequests);
+        JMenuItem sendToRequester = new JMenuItem(
+                Constant.messages.getString("crimsonautorize.menu.sendToRequester"));
+        sendToRequester.addActionListener(ev -> sendToRequestTab(messageToSend));
+        tablePopupMenu.add(sendToRequester);
 
         JMenuItem copyUrlItem = new JMenuItem(
                 Constant.messages.getString("crimsonautorize.menu.copyUrl"));
         copyUrlItem.addActionListener(ev -> copyUrlToClipboard(result.getOriginalMessage()));
         tablePopupMenu.add(copyUrlItem);
+
+        tablePopupMenu.addSeparator();
+
+        JMenuItem retestItem = new JMenuItem(
+                Constant.messages.getString("crimsonautorize.menu.retest"));
+        retestItem.setToolTipText(Constant.messages.getString("crimsonautorize.tooltip.retest"));
+        retestItem.addActionListener(ev -> extension.retest(result));
+        tablePopupMenu.add(retestItem);
+
+        JMenuItem reviewItem = new JMenuItem(
+                Constant.messages.getString("crimsonautorize.menu.editReview"));
+        reviewItem.addActionListener(ev -> editReview(result));
+        tablePopupMenu.add(reviewItem);
 
         tablePopupMenu.addSeparator();
 
@@ -579,14 +1056,14 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
     }
 
     private void sendToRequestTab(HttpMessage msg) {
-        if (msg == null) return;
+        if (msg == null) {
+            return;
+        }
         try {
-            // Try ExtensionRequester first (opens in the Requester tab)
             org.parosproxy.paros.control.Control control =
                     org.parosproxy.paros.control.Control.getSingleton();
             if (control != null) {
-                Object requester =
-                        control.getExtensionLoader().getExtension("ExtensionRequester");
+                Object requester = control.getExtensionLoader().getExtension("ExtensionRequester");
                 if (requester != null) {
                     try {
                         java.lang.reflect.Method method =
@@ -594,10 +1071,10 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
                         method.invoke(requester, msg);
                         return;
                     } catch (NoSuchMethodException ex) {
-                        LOGGER.debug("newRequesterPane not found, trying displayMessage");
                         try {
                             java.lang.reflect.Method method =
-                                    requester.getClass().getMethod("displayMessage",
+                                    requester.getClass().getMethod(
+                                            "displayMessage",
                                             org.zaproxy.zap.extension.httppanel.Message.class);
                             method.invoke(requester, msg);
                             return;
@@ -607,8 +1084,6 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
                     }
                 }
             }
-
-            // Fallback: show in main request panel
             org.parosproxy.paros.view.View.getSingleton().getRequestPanel().setMessage(msg);
         } catch (Exception ex) {
             LOGGER.error("Failed to send message to Request tab", ex);
@@ -630,16 +1105,217 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
     }
 
     private void updateStatus() {
+        if (statusLabel == null || tableModel == null) {
+            return;
+        }
         statusLabel.setText(Constant.messages.getString(
                 "crimsonautorize.status.summary",
-                String.valueOf(tableModel.getRowCount()),
+                String.valueOf(tableModel.getTotalCount()),
                 String.valueOf(tableModel.getEnforcedCount()),
                 String.valueOf(tableModel.getBypassedCount()),
-                String.valueOf(tableModel.getUndeterminedCount())));
+                String.valueOf(tableModel.getUndeterminedCount()),
+                String.valueOf(tableModel.getSkippedCount()),
+                String.valueOf(tableModel.getInvalidSessionCount()),
+                String.valueOf(tableModel.getDisabledCount())));
+        if (stateLabel != null) {
+            boolean active = extension.isActive();
+            stateLabel.setText(active
+                    ? "● " + Constant.messages.getString("crimsonautorize.status.active")
+                    : "○ " + Constant.messages.getString("crimsonautorize.status.idle"));
+            stateLabel.setForeground(active
+                    ? new Color(0, 140, 60)
+                    : UIManager.getColor("Label.disabledForeground"));
+        }
     }
 
     public ResultsTableModel getTableModel() {
         return tableModel;
+    }
+
+    /** Returns results currently visible after filters/sorting, in view order. */
+    private List<AuthorizationResult> getFilteredResults() {
+        Set<AuthorizationResult> visible = new LinkedHashSet<>();
+        for (int viewRow = 0; viewRow < resultsTable.getRowCount(); viewRow++) {
+            int modelRow = resultsTable.convertRowIndexToModel(viewRow);
+            AuthorizationResult result = tableModel.getResultAt(modelRow);
+            if (result != null) {
+                visible.add(result);
+            }
+        }
+        return new ArrayList<>(visible);
+    }
+
+    /** Replaces table contents when loading saved results. */
+    public void setResults(List<AuthorizationResult> results) {
+        tableModel.replaceAllResults(results);
+        originalViewer.clear();
+        if (unauthenticatedViewer != null) {
+            unauthenticatedViewer.clear();
+        }
+        for (HttpMessageViewer viewer : userViewers.values()) {
+            viewer.clear();
+        }
+        currentResult = null;
+        clearButton.setEnabled(tableModel.getRowCount() > 0);
+        exportButton.setEnabled(tableModel.getRowCount() > 0);
+        autoScrollEnabled = true;
+        if (autoScrollCheckBox != null) {
+            autoScrollCheckBox.setSelected(true);
+        }
+        applyFilter();
+        updateStatus();
+        updateFilterSummary();
+        updateEmptyState();
+        if (coveragePanel != null) coveragePanel.refresh();
+    }
+
+    /** Opens a dialog to edit manual verdict and notes for a result. */
+    private void editReview(AuthorizationResult result) {
+        JComboBox<ReviewVerdict> verdictCombo = new JComboBox<>(ReviewVerdict.values());
+        verdictCombo.setSelectedItem(result.getManualVerdict());
+        javax.swing.JTextArea notesArea = new javax.swing.JTextArea(result.getNotes(), 4, 40);
+        notesArea.setLineWrap(true);
+        notesArea.setWrapStyleWord(true);
+        JPanel panel = new JPanel(new GridBagLayout());
+        GridBagConstraints gbc = new GridBagConstraints();
+        gbc.insets = new Insets(4, 4, 4, 4);
+        gbc.anchor = GridBagConstraints.WEST;
+        gbc.gridx = 0;
+        gbc.gridy = 0;
+        panel.add(new JLabel(Constant.messages.getString("crimsonautorize.review.verdict")), gbc);
+        gbc.gridx = 1;
+        gbc.fill = GridBagConstraints.HORIZONTAL;
+        gbc.weightx = 1;
+        panel.add(verdictCombo, gbc);
+        gbc.gridx = 0;
+        gbc.gridy = 1;
+        gbc.weightx = 0;
+        gbc.fill = GridBagConstraints.NONE;
+        panel.add(new JLabel(Constant.messages.getString("crimsonautorize.review.notes")), gbc);
+        gbc.gridx = 1;
+        gbc.fill = GridBagConstraints.BOTH;
+        gbc.weightx = 1;
+        gbc.weighty = 1;
+        panel.add(new JScrollPane(notesArea), gbc);
+
+        int choice = JOptionPane.showConfirmDialog(
+                this,
+                panel,
+                Constant.messages.getString("crimsonautorize.review.title"),
+                JOptionPane.OK_CANCEL_OPTION,
+                JOptionPane.PLAIN_MESSAGE);
+        if (choice == JOptionPane.OK_OPTION) {
+            result.setManualVerdict((ReviewVerdict) verdictCombo.getSelectedItem());
+            result.setNotes(notesArea.getText());
+            tableModel.refreshResultMetadata(result);
+            updateStatus();
+            applyFilter();
+            updateFilterSummary();
+            updateEmptyState();
+        }
+    }
+
+    private void saveResultsToFile() {
+        List<AuthorizationResult> all = tableModel.getAllResults();
+        if (all.isEmpty()) {
+            JOptionPane.showMessageDialog(
+                    this,
+                    Constant.messages.getString("crimsonautorize.dialog.export.error.noResults"),
+                    Constant.messages.getString("crimsonautorize.button.saveResults"),
+                    JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        // The file holds live cookies and tokens. Tell the user before the save.
+        if (JOptionPane.showConfirmDialog(
+                        this,
+                        Constant.messages.getString("crimsonautorize.dialog.save.secrets"),
+                        Constant.messages.getString("crimsonautorize.button.saveResults"),
+                        JOptionPane.OK_CANCEL_OPTION,
+                        JOptionPane.WARNING_MESSAGE)
+                != JOptionPane.OK_OPTION) {
+            return;
+        }
+        JFileChooser chooser = new JFileChooser();
+        chooser.setFileFilter(new javax.swing.filechooser.FileNameExtensionFilter(
+                "Crimson Authorizer results (*.json)", "json"));
+        chooser.setSelectedFile(new File("crimsonauthorizer_results.json"));
+        if (chooser.showSaveDialog(this) != JFileChooser.APPROVE_OPTION) {
+            return;
+        }
+        File file = chooser.getSelectedFile();
+        if (!file.getName().toLowerCase().endsWith(".json")) {
+            file = new File(file.getAbsolutePath() + ".json");
+        }
+        final File target = file;
+        new SwingWorker<Void, Void>() {
+            @Override
+            protected Void doInBackground() throws Exception {
+                ResultsPersistenceService.save(all, target);
+                return null;
+            }
+
+            @Override
+            protected void done() {
+                try {
+                    get();
+                    JOptionPane.showMessageDialog(
+                            CrimsonAutorizePanel.this,
+                            Constant.messages.getString(
+                                    "crimsonautorize.dialog.export.success", target.getName()),
+                            Constant.messages.getString("crimsonautorize.button.saveResults"),
+                            JOptionPane.INFORMATION_MESSAGE);
+                } catch (Exception ex) {
+                    showFileError(ex);
+                }
+            }
+        }.execute();
+    }
+
+    private void loadResultsFromFile() {
+        JFileChooser chooser = new JFileChooser();
+        chooser.setFileFilter(new javax.swing.filechooser.FileNameExtensionFilter(
+                "Crimson Authorizer results (*.json)", "json"));
+        if (chooser.showOpenDialog(this) != JFileChooser.APPROVE_OPTION) {
+            return;
+        }
+        final File file = chooser.getSelectedFile();
+        new SwingWorker<List<AuthorizationResult>, Void>() {
+            @Override
+            protected List<AuthorizationResult> doInBackground() throws Exception {
+                return ResultsPersistenceService.load(file);
+            }
+
+            @Override
+            protected void done() {
+                try {
+                    List<AuthorizationResult> loaded = get();
+                    com.crimsonwall.crimsonauthorizer.RunComparisonService.Summary comparison =
+                            com.crimsonwall.crimsonauthorizer.RunComparisonService.compare(
+                                    tableModel.getAllResults(), loaded);
+                    extension.replaceResults(loaded);
+                    JOptionPane.showMessageDialog(
+                            CrimsonAutorizePanel.this,
+                            Constant.messages.getString(
+                                    "crimsonautorize.results.loaded",
+                                    String.valueOf(loaded.size()),
+                                    file.getName())
+                                    + "\n" + comparison.describe(),
+                            Constant.messages.getString("crimsonautorize.button.loadResults"),
+                            JOptionPane.INFORMATION_MESSAGE);
+                } catch (Exception ex) {
+                    showFileError(ex);
+                }
+            }
+        }.execute();
+    }
+
+    private void showFileError(Exception ex) {
+        Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+        JOptionPane.showMessageDialog(
+                this,
+                cause.getMessage() != null ? cause.getMessage() : cause.toString(),
+                Constant.messages.getString("crimsonautorize.dialog.export.title"),
+                JOptionPane.ERROR_MESSAGE);
     }
 
     /** Start/Stop button listener. */
@@ -647,13 +1323,23 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
         @Override
         public void actionPerformed(ActionEvent e) {
             if (startStopButton.isSelected()) {
+                if (!testingConsentGiven) {
+                    int confirm = JOptionPane.showConfirmDialog(
+                            CrimsonAutorizePanel.this,
+                            Constant.messages.getString("crimsonautorize.start.consent"),
+                            Constant.messages.getString("crimsonautorize.start.consent.title"),
+                            JOptionPane.YES_NO_OPTION,
+                            JOptionPane.WARNING_MESSAGE);
+                    if (confirm != JOptionPane.YES_OPTION) {
+                        startStopButton.setSelected(false);
+                        return;
+                    }
+                    testingConsentGiven = true;
+                }
                 extension.startTesting();
-                startStopButton.setText(Constant.messages.getString("crimsonautorize.button.stop"));
-                refreshTableColumns();
+                mainTabs.setSelectedIndex(0);
             } else {
                 extension.stopTesting();
-                startStopButton.setText(Constant.messages.getString("crimsonautorize.button.start"));
-                updateStartButtonState();
             }
         }
     }
@@ -662,8 +1348,8 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
     private class ExportListener implements ActionListener {
         @Override
         public void actionPerformed(ActionEvent e) {
-            List<AuthorizationResult> allResults = tableModel.getAllResults();
-            if (allResults.isEmpty()) {
+            List<AuthorizationResult> visibleResults = getFilteredResults();
+            if (visibleResults.isEmpty()) {
                 JOptionPane.showMessageDialog(
                         CrimsonAutorizePanel.this,
                         Constant.messages.getString("crimsonautorize.dialog.export.error.noResults"),
@@ -674,70 +1360,83 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
 
             String[] options = {
                 Constant.messages.getString("crimsonautorize.export.csv"),
-                Constant.messages.getString("crimsonautorize.export.html")
+                Constant.messages.getString("crimsonautorize.export.html"),
+                Constant.messages.getString("crimsonautorize.export.json"),
+                Constant.messages.getString("crimsonautorize.export.sarif"),
+                Constant.messages.getString("crimsonautorize.export.junit")
             };
-            int choice =
-                    JOptionPane.showOptionDialog(
-                            CrimsonAutorizePanel.this,
-                            Constant.messages.getString("crimsonautorize.dialog.export.prompt"),
-                            Constant.messages.getString("crimsonautorize.dialog.export.title"),
-                            JOptionPane.DEFAULT_OPTION,
-                            JOptionPane.QUESTION_MESSAGE,
-                            null,
-                            options,
-                            options[0]);
-
-            if (choice == 0) {
-                exportCsv(allResults);
-            } else if (choice == 1) {
-                exportHtml(allResults);
+            int choice = JOptionPane.showOptionDialog(
+                    CrimsonAutorizePanel.this,
+                    Constant.messages.getString("crimsonautorize.dialog.export.prompt"),
+                    Constant.messages.getString("crimsonautorize.dialog.export.title"),
+                    JOptionPane.DEFAULT_OPTION,
+                    JOptionPane.QUESTION_MESSAGE,
+                    null,
+                    options,
+                    options[0]);
+            if (choice < 0 || choice > 4) {
+                return;
             }
-        }
 
-        private void exportCsv(List<AuthorizationResult> results) {
-            javax.swing.JFileChooser chooser = new javax.swing.JFileChooser();
-            chooser.setSelectedFile(new java.io.File("crimsonautorize_results.csv"));
-            if (chooser.showSaveDialog(CrimsonAutorizePanel.this) == javax.swing.JFileChooser.APPROVE_OPTION) {
-                try {
-                    ResultsExportService.exportToCsv(results, chooser.getSelectedFile());
-                    JOptionPane.showMessageDialog(
-                            CrimsonAutorizePanel.this,
-                            Constant.messages.getString("crimsonautorize.dialog.export.success",
-                                    chooser.getSelectedFile().getName()),
-                            Constant.messages.getString("crimsonautorize.dialog.export.title"),
-                            JOptionPane.INFORMATION_MESSAGE);
-                } catch (Exception ex) {
-                    JOptionPane.showMessageDialog(
-                            CrimsonAutorizePanel.this,
-                            Constant.messages.getString("crimsonautorize.dialog.export.error.failed",
-                                    ex.getMessage()),
-                            Constant.messages.getString("crimsonautorize.dialog.export.title"),
-                            JOptionPane.ERROR_MESSAGE);
+            String extensionName = choice == 0 ? "csv" : choice == 1 ? "html"
+                    : choice == 2 ? "json" : choice == 3 ? "sarif" : "xml";
+            JFileChooser chooser = new JFileChooser();
+            chooser.setSelectedFile(new File("crimsonautorizer_results." + extensionName));
+            if (chooser.showSaveDialog(CrimsonAutorizePanel.this) != JFileChooser.APPROVE_OPTION) {
+                return;
+            }
+            File file = chooser.getSelectedFile();
+            if (file.exists()) {
+                int overwrite = JOptionPane.showConfirmDialog(
+                        CrimsonAutorizePanel.this,
+                        Constant.messages.getString("crimsonautorize.dialog.export.overwrite", file.getName()),
+                        Constant.messages.getString("crimsonautorize.dialog.export.title"),
+                        JOptionPane.YES_NO_OPTION,
+                        JOptionPane.WARNING_MESSAGE);
+                if (overwrite != JOptionPane.YES_OPTION) {
+                    return;
                 }
             }
-        }
-
-        private void exportHtml(List<AuthorizationResult> results) {
-            javax.swing.JFileChooser chooser = new javax.swing.JFileChooser();
-            chooser.setSelectedFile(new java.io.File("crimsonautorize_results.html"));
-            if (chooser.showSaveDialog(CrimsonAutorizePanel.this) == javax.swing.JFileChooser.APPROVE_OPTION) {
-                try {
-                    ResultsExportService.exportToHtml(results, chooser.getSelectedFile());
-                    JOptionPane.showMessageDialog(
-                            CrimsonAutorizePanel.this,
-                            Constant.messages.getString("crimsonautorize.dialog.export.success",
-                                    chooser.getSelectedFile().getName()),
-                            Constant.messages.getString("crimsonautorize.dialog.export.title"),
-                            JOptionPane.INFORMATION_MESSAGE);
-                } catch (Exception ex) {
-                    JOptionPane.showMessageDialog(
-                            CrimsonAutorizePanel.this,
-                            Constant.messages.getString("crimsonautorize.dialog.export.error.failed",
-                                    ex.getMessage()),
-                            Constant.messages.getString("crimsonautorize.dialog.export.title"),
-                            JOptionPane.ERROR_MESSAGE);
+            final int format = choice;
+            new SwingWorker<Void, Void>() {
+                @Override
+                protected Void doInBackground() throws Exception {
+                    if (format == 0) {
+                        ResultsExportService.exportToCsv(visibleResults, file);
+                    } else if (format == 1) {
+                        ResultsExportService.exportToHtml(visibleResults, file);
+                    } else if (format == 2) {
+                        ResultsExportService.exportToJson(visibleResults, file);
+                    } else if (format == 3) {
+                        ResultsExportService.exportToSarif(visibleResults, file);
+                    } else {
+                        ResultsExportService.exportToJunit(visibleResults, file);
+                    }
+                    return null;
                 }
-            }
+
+                @Override
+                protected void done() {
+                    try {
+                        get();
+                        JOptionPane.showMessageDialog(
+                                CrimsonAutorizePanel.this,
+                                Constant.messages.getString(
+                                        "crimsonautorize.dialog.export.success", file.getName()),
+                                Constant.messages.getString("crimsonautorize.dialog.export.title"),
+                                JOptionPane.INFORMATION_MESSAGE);
+                    } catch (Exception ex) {
+                        Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+                        JOptionPane.showMessageDialog(
+                                CrimsonAutorizePanel.this,
+                                Constant.messages.getString(
+                                        "crimsonautorize.dialog.export.error.failed",
+                                        cause.getMessage()),
+                                Constant.messages.getString("crimsonautorize.dialog.export.title"),
+                                JOptionPane.ERROR_MESSAGE);
+                    }
+                }
+            }.execute();
         }
     }
 }

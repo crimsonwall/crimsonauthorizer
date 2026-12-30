@@ -22,18 +22,27 @@ import java.net.URL;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Pattern;
 import javax.swing.ImageIcon;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.parosproxy.paros.extension.ExtensionAdaptor;
 import org.parosproxy.paros.extension.ExtensionHook;
+import org.parosproxy.paros.control.Control;
+import org.parosproxy.paros.extension.SessionChangedListener;
+import org.parosproxy.paros.model.Model;
+import org.parosproxy.paros.model.Session;
 import org.parosproxy.paros.network.HttpMessage;
 import org.parosproxy.paros.network.HttpSender;
 import com.crimsonwall.crimsonauthorizer.api.CrimsonAutorizeAPI;
@@ -44,10 +53,6 @@ import org.zaproxy.zap.utils.DisplayUtils;
 
 /**
  * Main extension class for Crimson Authorizer.
- *
- * <p>Intercepts HTTP traffic from ZAP's proxy, replays each request with substituted credentials
- * (low-privilege users and unauthenticated access), and compares responses to detect authorization
- * enforcement issues.
  */
 public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements HttpSenderListener {
 
@@ -68,22 +73,40 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
 
     private volatile boolean active = false;
     private final List<AuthorizationResult> results = new CopyOnWriteArrayList<>();
+    private final Object resultsLock = new Object();
     private final AtomicInteger resultIdCounter = new AtomicInteger(0);
+    private final AtomicLong resultsGeneration = new AtomicLong(0);
+    private final Map<String, Long> seenSignatures = new ConcurrentHashMap<>();
     private ExecutorService threadPool;
 
     // Full application test tracking
+    private final Object fullTestLock = new Object();
     private volatile boolean fullTestRunning = false;
     private final AtomicInteger fullTestProgress = new AtomicInteger(0);
     private final AtomicInteger fullTestTotal = new AtomicInteger(0);
     private final AtomicInteger fullTestCompleted = new AtomicInteger(0);
     private volatile boolean fullTestCancelled = false;
-    private Runnable fullTestCompletionCallback;
+    private volatile Runnable fullTestCompletionCallback;
 
     /** Maximum number of pending messages in the queue to prevent overwhelming the system. */
-    private static final int MAX_PENDING_MESSAGES = 50;
+    private static final int MAX_PENDING_MESSAGES = 2000;
 
     /** Maximum number of stored results to prevent unbounded memory growth. */
-    private static final int MAX_RESULTS = 10000;
+    private static final int MAX_RESULTS = 100000;
+
+    /** Maximum number of deduplication signatures before triggering eviction. */
+    private static final int MAX_SEEN_SIGNATURES = 10000;
+
+    private final AtomicInteger workerCounter = new AtomicInteger(0);
+
+    /** Changes on Stop, so that waiting replays do not run. */
+    private final AtomicLong stopEpoch = new AtomicLong();
+
+    /** Requests that were not tested because the queue was full. */
+    private final AtomicInteger droppedRequests = new AtomicInteger();
+
+    /** The ZAP session that owns the users and results. */
+    private volatile long sessionId = -1;
 
     public ExtensionCrimsonAutorize() {
         super(NAME);
@@ -95,7 +118,7 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
         super.hook(extensionHook);
 
         options = new CrimsonAutorizeOptions();
-        tester = new AuthorizationTester();
+        tester = new AuthorizationTester(this::isTrustedTarget);
         api = new CrimsonAutorizeAPI(this);
 
         // Create a bounded thread pool with daemon threads to prevent blocking ZAP shutdown
@@ -107,23 +130,81 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
                 workQueue,
                 r -> {
                     Thread t = new Thread(r);
-                    t.setDaemon(true); // Allow ZAP to exit even if threads are running
-                    t.setName("CrimsonAutorize-Worker-" + t.threadId());
+                    t.setDaemon(true);
+                    t.setName("CrimsonAutorize-Worker-" + workerCounter.incrementAndGet());
                     return t;
                 });
         ((ThreadPoolExecutor) threadPool).allowCoreThreadTimeOut(true);
 
         extensionHook.addOptionsParamSet(options);
+        extensionHook.addSessionListener(
+                new SessionChangedListener() {
+                    @Override
+                    public void sessionChanged(Session session) {
+                        onSessionChanged(session == null ? -1 : session.getSessionId());
+                    }
+
+                    @Override
+                    public void sessionAboutToChange(Session session) {
+                        // Nothing to do. The change is handled after it happens.
+                    }
+
+                    @Override
+                    public void sessionScopeChanged(Session session) {
+                        // Not used.
+                    }
+
+                    @Override
+                    public void sessionModeChanged(Control.Mode mode) {
+                        // Not used.
+                    }
+                });
+        try {
+            Session current = Model.getSingleton().getSession();
+            sessionId = current == null ? -1 : current.getSessionId();
+        } catch (RuntimeException e) {
+            LOGGER.debug("No session at hook time", e);
+        }
         extensionHook.addHttpSenderListener(this);
         extensionHook.addApiImplementor(api);
+
+        if (extensionHook.getHookMenu() != null) {
+            extensionHook.getHookMenu().addPopupMenuItem(
+                    new com.crimsonwall.crimsonauthorizer.ui.PopupMenuSendToCrimson(this));
+            extensionHook.getHookMenu().addPopupMenuItem(
+                    new com.crimsonwall.crimsonauthorizer.ui.PopupMenuAddUserFromRequest(this));
+        }
 
         if (hasView()) {
             extensionHook.getHookView().addWorkPanel(getMainPanel());
             extensionHook.getHookView().addOptionPanel(options.getOptionsPanel());
-            options.getOptionsPanel().setOnOptionsSaved(this::refreshTableColumns);
+            options.getOptionsPanel().setOnOptionsSaved(this::handleOptionsChanged);
         }
 
         LOGGER.info("Crimson Authorizer extension hooked successfully");
+    }
+
+    /**
+     * Credentials and results belong to one engagement. A real session change removes them. A
+     * save of the current session keeps the same id and keeps them.
+     */
+    void onSessionChanged(long newSessionId) {
+        if (newSessionId >= 0 && newSessionId == sessionId) {
+            return;
+        }
+        sessionId = newSessionId;
+        stopTesting();
+        options.clearUsers();
+        clearResults();
+        droppedRequests.set(0);
+        refreshUsersTab();
+        refreshTableColumns();
+    }
+
+    /** True when an unbound user can bind to the host of this request. */
+    private boolean isTrustedTarget(HttpMessage msg) {
+        return (!options.getAllowedHostsList().isEmpty() && allowTestedHost(msg))
+                || (ScopeUtils.hasScope() && ScopeUtils.isInScope(msg));
     }
 
     @Override
@@ -131,36 +212,25 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
         return true;
     }
 
+    private void handleOptionsChanged() {
+        SessionValidator.clearCache();
+        refreshTableColumns();
+    }
+
     private boolean isExcludedExtension(HttpMessage msg) {
         try {
-            String uri = msg.getRequestHeader().getURI().toString();
-            if (uri == null || uri.isEmpty()) {
+            String path = msg.getRequestHeader().getURI().getPath();
+            if (path == null || path.isEmpty()) {
                 return false;
             }
-
-            // Extract the path from the URI and check for file extension
-            String path = uri.toLowerCase();
-
-            // Handle URLs with query strings and fragments
-            int queryStart = path.indexOf('?');
-            if (queryStart > 0) {
-                path = path.substring(0, queryStart);
+            path = path.toLowerCase();
+            int lastSlash = path.lastIndexOf('/');
+            String fileName = lastSlash >= 0 ? path.substring(lastSlash + 1) : path;
+            int lastDot = fileName.lastIndexOf('.');
+            if (lastDot < 0 || lastDot == fileName.length() - 1) {
+                return false;
             }
-            int fragmentStart = path.indexOf('#');
-            if (fragmentStart > 0) {
-                path = path.substring(0, fragmentStart);
-            }
-
-            // Find the last dot in the path
-            int lastDot = path.lastIndexOf('.');
-            if (lastDot < 0 || lastDot == path.length() - 1) {
-                return false; // No extension or dot at the end
-            }
-
-            // Extract extension (everything after the last dot)
-            String extension = path.substring(lastDot + 1);
-
-            // Check against excluded extensions list
+            String extension = fileName.substring(lastDot + 1);
             return options.getExcludeExtensions().contains(extension);
         } catch (Exception e) {
             LOGGER.debug("Error checking file extension for exclusion", e);
@@ -170,22 +240,17 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
 
     @Override
     public void unload() {
-        super.unload();
         active = false;
+        SessionValidator.clearCache();
+        super.unload();
 
-        // Gracefully shut down thread pool
+        fullTestCancelled = true;
         if (threadPool != null) {
-            threadPool.shutdown(); // Stop accepting new tasks
+            // Drop waiting work at once. A long wait here would block the user interface.
+            threadPool.shutdownNow();
             try {
-                // Wait up to 5 seconds for tasks to complete
-                if (!threadPool.awaitTermination(5, TimeUnit.SECONDS)) {
-                    // Force shutdown if tasks don't complete
-                    threadPool.shutdownNow();
-                    // Wait another 2 seconds for forceful shutdown
-                    threadPool.awaitTermination(2, TimeUnit.SECONDS);
-                }
+                threadPool.awaitTermination(2, TimeUnit.SECONDS);
             } catch (InterruptedException e) {
-                threadPool.shutdownNow();
                 Thread.currentThread().interrupt();
             }
         }
@@ -206,7 +271,7 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
     @Override
     public URL getURL() {
         try {
-            return URI.create("https://github.com/crimsonwall/crimsonautorize").toURL();
+            return URI.create("https://github.com/crimsonwall/crimsonauthorizer").toURL();
         } catch (Exception e) {
             return null;
         }
@@ -215,12 +280,13 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
     /** Returns the add-on's icon, cached for reuse. */
     public static ImageIcon getIcon() {
         if (cachedIcon == null) {
-            cachedIcon =
-                    new ImageIcon(
-                            DisplayUtils.getScaledIcon(
-                                            ExtensionCrimsonAutorize.class.getResource(
-                                                    "resources/crimsonauthorizer-icon.png"))
-                                    .getImage());
+            java.net.URL resource =
+                    ExtensionCrimsonAutorize.class.getResource("resources/crimsonauthorizer-icon.png");
+            if (resource == null) {
+                cachedIcon = new ImageIcon();
+            } else {
+                cachedIcon = new ImageIcon(DisplayUtils.getScaledIcon(resource).getImage());
+            }
         }
         return cachedIcon;
     }
@@ -239,7 +305,7 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
 
     @Override
     public void onHttpResponseReceive(HttpMessage msg, int initiator, HttpSender sender) {
-        if (!active) {
+        if (!active || msg == null) {
             return;
         }
 
@@ -249,60 +315,225 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
         } else if (initiator == HttpSender.MANUAL_REQUEST_INITIATOR && options.isTestRequester()) {
             // Process Requester requests only if enabled
         } else {
-            // Skip all other initiators
             return;
         }
 
-        // Skip our own replayed requests
+        // Skip our own replayed requests. ZAP can replace the user object, so check both.
+        if (AuthorizationTester.isOwnSend()) {
+            return;
+        }
         if (msg.getUserObject() instanceof String
                 && AuthorizationTester.REPLAY_MARKER.equals(msg.getUserObject())) {
             return;
         }
 
-        // Must have a response
-        if (msg.getResponseHeader() == null) {
-            return;
-        }
-
-        // Check ignore 204 - skip testing if original has no content to compare
-        // Note: 304 responses are now handled in EnforcementDetector - we test them
-        // since a bypass would show as the unauthorized user also getting 304 (cached access)
-        if (options.isIgnore304()) {
-            int code = msg.getResponseHeader().getStatusCode();
-            if (code == 204) {
-                LOGGER.debug("Skipping 204 No Content response - no body to compare");
-                return;
-            }
-        }
-
-        // Check if URL has an excluded file extension
-        if (isExcludedExtension(msg)) {
-            return;
-        }
-
-        // Apply interception filters
-        List<InterceptionFilterRule> filterRules = options.getInterceptionFilterRules();
-        InterceptionFilter filter = new InterceptionFilter(filterRules);
-        if (!filter.shouldTest(msg)) {
+        if (!passesFilters(msg)) {
             return;
         }
 
         // Check if thread pool queue is full to prevent overwhelming the system
-        if (threadPool instanceof ThreadPoolExecutor) {
-            ThreadPoolExecutor tpe = (ThreadPoolExecutor) threadPool;
-            if (tpe.getQueue().size() >= MAX_PENDING_MESSAGES) {
-                LOGGER.warn("Thread pool queue full ({}), skipping message to prevent overwhelming system",
-                        tpe.getQueue().size());
-                return;
-            }
+        if (isQueueFull()) {
+            LOGGER.warn("Queue full ({}), request not tested ({} dropped): {}",
+                    MAX_PENDING_MESSAGES, droppedRequests.incrementAndGet(), safeUrl(msg));
+            return;
         }
 
-        // Submit to thread pool for async testing
-        threadPool.submit(() -> processMessage(msg));
+        if (options.isDeduplicateRequests() && isDuplicate(msg)) {
+            return;
+        }
+
+        try {
+            submitReplay(msg);
+        } catch (RejectedExecutionException e) {
+            LOGGER.warn("Testing queue full, skipping request: {}", safeUrl(msg));
+        }
+    }
+
+    private void submitReplay(HttpMessage msg) {
+        long generation = resultsGeneration.get();
+        long epoch = stopEpoch.get();
+        threadPool.submit(
+                () -> {
+                    if (epoch == stopEpoch.get()) {
+                        processMessage(msg, generation);
+                    }
+                });
+    }
+
+    /** Applies response, method, extension, scope and interception filter checks. */
+    private boolean passesFilters(HttpMessage msg) {
+        return passesFilters(
+                msg, options.isSafeMethodsOnly(), options.isExcludeLogoutPaths());
+    }
+
+    private boolean passesFilters(
+            HttpMessage msg, boolean safeMethodsOnlyOverride, boolean excludeLogoutPathsOverride) {
+        if (msg.getResponseHeader() == null || msg.getResponseHeader().isEmpty()) {
+            return false;
+        }
+        int code = msg.getResponseHeader().getStatusCode();
+        if (code <= 0) {
+            return false;
+        }
+
+        if (options.isSkipNoContent() && code == 204) {
+            LOGGER.debug("Skipping 204 No Content response - no body to compare");
+            return false;
+        }
+
+        if (isExcludedExtension(msg)) {
+            return false;
+        }
+
+        if (!allowTestedHost(msg)) {
+            LOGGER.debug("Skipping host not in allowed hosts list: {}", safeUrl(msg));
+            return false;
+        }
+
+        if (safeMethodsOnlyOverride && !isSafeMethod(msg)) {
+            LOGGER.debug("Skipping non-safe method {} (safe methods only mode)",
+                    msg.getRequestHeader().getMethod());
+            return false;
+        }
+
+        try {
+            String method = msg.getRequestHeader().getMethod();
+            String url = msg.getRequestHeader().getURI().toString();
+            EndpointRisk.Risk risk = EndpointRisk.classify(method, url);
+            if (!options.isAllowDestructiveOperations() && risk == EndpointRisk.Risk.DESTRUCTIVE) {
+                LOGGER.debug("Skipping destructive-risk endpoint (allowDestructiveOperations=false): {}",
+                        safeUrl(msg));
+                return false;
+            }
+        } catch (Exception ignored) {
+        }
+
+        if (excludeLogoutPathsOverride && isLogoutLike(msg)) {
+            LOGGER.debug("Skipping logout/session-destroying endpoint: {}", safeUrl(msg));
+            return false;
+        }
+
+        // Enforce ZAP scope when scope is defined and the option is enabled.
+        if (options.isOnlyInScope() && ScopeUtils.hasScope() && !ScopeUtils.isInScope(msg)) {
+            LOGGER.debug("Skipping out-of-scope request: {}", safeUrl(msg));
+            return false;
+        }
+
+        List<InterceptionFilterRule> filterRules = new ArrayList<>(options.getInterceptionFilterRules());
+        if (!filterRules.isEmpty()) {
+            InterceptionFilter filter = new InterceptionFilter(filterRules);
+            if (!filter.shouldTest(msg)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean allowTestedHost(HttpMessage msg) {
+        List<String> allowed = options.getAllowedHostsList();
+        if (allowed.isEmpty()) {
+            return true;
+        }
+        try {
+            String host = msg.getRequestHeader().getURI().getHost();
+            if (host == null) {
+                return false;
+            }
+            String lower = host.toLowerCase();
+            for (String allowedHost : allowed) {
+                if (lower.equals(allowedHost) || lower.endsWith("." + allowedHost)) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    private static boolean isLogoutLike(HttpMessage msg) {
+        try {
+            String path = msg.getRequestHeader().getURI().getPath();
+            if (path == null) {
+                return false;
+            }
+            String lower = path.toLowerCase();
+            return lower.contains("/logout")
+                    || lower.contains("/log-out")
+                    || lower.contains("/signout")
+                    || lower.contains("/sign-out")
+                    || lower.contains("/logoff")
+                    || lower.contains("/log-off")
+                    || lower.contains("/endsession")
+                    || lower.contains("/end-session")
+                    || lower.contains("destroy-session")
+                    || lower.contains("kill-session");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static boolean isSafeMethod(HttpMessage msg) {
+        String method = msg.getRequestHeader().getMethod();
+        return method == null
+                || "GET".equalsIgnoreCase(method)
+                || "HEAD".equalsIgnoreCase(method)
+                || "OPTIONS".equalsIgnoreCase(method);
+    }
+
+    private boolean isDuplicate(HttpMessage msg) {
+        String signature = RequestSignature.generateSignature(
+                msg, options.isDeduplicationIncludeBody() || !isSafeMethod(msg), null);
+        long now = System.currentTimeMillis();
+        long window = options.getDeduplicationWindowMs();
+        final boolean[] duplicate = {false};
+        seenSignatures.compute(signature, (key, lastSeen) -> {
+            if (lastSeen != null && (now - lastSeen) < window) {
+                duplicate[0] = true;
+                return lastSeen;
+            }
+            return now;
+        });
+
+        if (seenSignatures.size() > MAX_SEEN_SIGNATURES) {
+            seenSignatures.entrySet().removeIf(e -> (now - e.getValue()) > window);
+            while (seenSignatures.size() > MAX_SEEN_SIGNATURES) {
+                Map.Entry<String, Long> oldest = null;
+                for (Map.Entry<String, Long> entry : seenSignatures.entrySet()) {
+                    if (oldest == null || entry.getValue() < oldest.getValue()) {
+                        oldest = entry;
+                    }
+                }
+                if (oldest == null) {
+                    break;
+                }
+                seenSignatures.remove(oldest.getKey());
+            }
+        }
+        return duplicate[0];
+    }
+
+    private boolean isQueueFull() {
+        if (threadPool instanceof ThreadPoolExecutor) {
+            ThreadPoolExecutor tpe = (ThreadPoolExecutor) threadPool;
+            return tpe.getQueue().size() >= MAX_PENDING_MESSAGES;
+        }
+        return false;
+    }
+
+    private static String safeUrl(HttpMessage msg) {
+        try {
+            return msg.getRequestHeader().getURI().toString();
+        } catch (Exception e) {
+            return "unknown";
+        }
     }
 
     /** Process an intercepted message: snapshot config, replay with modified creds, store result. */
-    private void processMessage(HttpMessage msg) {
+    private void processMessage(HttpMessage msg, long generation) {
+        processMessage(msg, generation, RunPolicy.unlimited());
+    }
+
+    private void processMessage(HttpMessage msg, long generation, RunPolicy policy) {
         try {
             // Snapshot current configuration for consistency
             List<AuthCredentials> userSnapshot = new ArrayList<>(options.getUsers());
@@ -312,6 +543,11 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
             List<String> authHeadersToStrip = new ArrayList<>(options.getAuthHeadersToStrip());
             List<String> authHeaderRegexToStrip = new ArrayList<>(options.getAuthHeaderRegexToStrip());
             int maxMessageSize = options.getMaxMessageSize();
+            int bodySimilarityThreshold = options.getBodySimilarityThreshold();
+            List<Pattern> bodyStripRegexes = parseStripRegexes(options.getBodyStripRegexes());
+            boolean replaceDynamicTokens = options.isReplaceDynamicTokens();
+            boolean useZapUsers = options.isUseZapUsers();
+            List<AccessMatrixRule> matrixRules = new ArrayList<>(options.getAccessMatrixRules());
 
             AuthorizationResult result =
                     tester.testRequest(
@@ -322,15 +558,30 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
                             andLogic,
                             authHeadersToStrip,
                             authHeaderRegexToStrip,
-                            maxMessageSize);
+                            maxMessageSize,
+                            bodySimilarityThreshold,
+                            bodyStripRegexes,
+                            replaceDynamicTokens,
+                            useZapUsers,
+                            policy);
 
             if (result != null) {
-                result.setId(resultIdCounter.incrementAndGet());
-                trimResults();
-                results.add(result);
-                notifyResultAdded(result);
-                if (result.getWorstStatus() == EnforcementStatus.BYPASSED && options.isEnableAlerts()) {
-                    AlertRaiser.raiseAuthorizationBypass(msg, result, "Replay");
+                AccessMatrixEvaluator.apply(result, matrixRules);
+                boolean added = false;
+                synchronized (resultsLock) {
+                    if (generation != resultsGeneration.get()) {
+                        return;
+                    }
+                    result.setId(resultIdCounter.incrementAndGet());
+                    results.add(result);
+                    trimResults();
+                    added = true;
+                }
+                if (added) {
+                    notifyResultAdded(result);
+                    if (result.getWorstStatus() == EnforcementStatus.BYPASSED && options.isEnableAlerts()) {
+                        AlertRaiser.raiseAuthorizationBypass(msg, result, "Replay");
+                    }
                 }
             }
         } catch (Exception e) {
@@ -338,11 +589,35 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
         }
     }
 
-    /** Trims the results list to prevent unbounded memory growth. */
+    /**
+     * Parses strip regexes string into a list of Pattern objects. Default dynamic-token patterns
+     * from {@link TokenStripper} are always included first.
+     */
+    private List<Pattern> parseStripRegexes(String regexesStr) {
+        List<Pattern> patterns = new ArrayList<>(TokenStripper.getComparisonPatterns());
+        if (regexesStr == null || regexesStr.trim().isEmpty()) {
+            return patterns;
+        }
+
+        String[] lines = regexesStr.split("\\r?\\n");
+        for (String line : lines) {
+            String trimmed = line.trim();
+            if (!trimmed.isEmpty()) {
+                try {
+                    patterns.add(Pattern.compile(trimmed));
+                } catch (Exception e) {
+                    LOGGER.warn("Invalid strip regex pattern: {}", trimmed, e);
+                }
+            }
+        }
+        return patterns;
+    }
+
+    /** Trims the results list to prevent unbounded memory growth. Caller holds resultsLock. */
     private void trimResults() {
-        int excess = results.size() - MAX_RESULTS;
+        int max = Math.max(1, Math.min(MAX_RESULTS, options.getMaxResults()));
+        int excess = results.size() - max;
         if (excess > 0) {
-            // Batch remove from the front to avoid O(n^2) on CopyOnWriteArrayList
             results.subList(0, excess).clear();
         }
     }
@@ -353,15 +628,28 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
         }
     }
 
+    private void notifyTestingStateChanged() {
+        if (hasView() && mainPanel != null) {
+            boolean state = active;
+            javax.swing.SwingUtilities.invokeLater(() -> mainPanel.setTestingActive(state));
+        }
+    }
+
     // --- Public API ---
 
     public void startTesting() {
         active = true;
+        seenSignatures.clear();
+        notifyTestingStateChanged();
         LOGGER.info("Crimson Authorizer testing started");
     }
 
     public void stopTesting() {
         active = false;
+        stopEpoch.incrementAndGet();
+        cancelFullTest();
+        SessionValidator.clearCache();
+        notifyTestingStateChanged();
         LOGGER.info("Crimson Authorizer testing stopped");
     }
 
@@ -370,15 +658,64 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
     }
 
     public void clearResults() {
-        results.clear();
-        resultIdCounter.set(0);
+        synchronized (resultsLock) {
+            resultsGeneration.incrementAndGet();
+            results.clear();
+            resultIdCounter.set(0);
+        }
+        seenSignatures.clear();
+        SessionValidator.clearCache();
+        AlertRaiser.clearRaisedAlerts();
         if (hasView() && mainPanel != null) {
             javax.swing.SwingUtilities.invokeLater(() -> mainPanel.clearTable());
         }
     }
 
+    /**
+     * Submits an HTTP message for authorization testing via the thread pool.
+     *
+     * @return true if the message was submitted for testing, false if rejected.
+     */
+    public boolean submitForTesting(HttpMessage msg) {
+        if (msg == null || isQueueFull() || threadPool == null) {
+            return false;
+        }
+        try {
+            submitReplay(msg);
+            return true;
+        } catch (RejectedExecutionException e) {
+            LOGGER.warn("Testing queue full, cannot submit manual test");
+            return false;
+        }
+    }
+
     public List<AuthorizationResult> getResults() {
-        return Collections.unmodifiableList(results);
+        return Collections.unmodifiableList(new ArrayList<>(results));
+    }
+
+    /** Replaces all stored results (used when loading a saved session). */
+    public void replaceResults(List<AuthorizationResult> newResults) {
+        synchronized (resultsLock) {
+            resultsGeneration.incrementAndGet();
+            results.clear();
+            int maxId = 0;
+            if (newResults != null) {
+                for (AuthorizationResult result : newResults) {
+                    if (result != null) {
+                        results.add(result);
+                        maxId = Math.max(maxId, result.getId());
+                    }
+                }
+            }
+            resultIdCounter.set(maxId);
+            trimResults();
+        }
+        SessionValidator.clearCache();
+        AlertRaiser.clearRaisedAlerts();
+        if (hasView() && mainPanel != null) {
+            List<AuthorizationResult> loaded = getResults();
+            javax.swing.SwingUtilities.invokeLater(() -> mainPanel.setResults(loaded));
+        }
     }
 
     public CrimsonAutorizeOptions getOptions() {
@@ -391,30 +728,127 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
 
     public void addUser(AuthCredentials user) {
         options.addUser(user);
+        SessionValidator.clearCache();
+        refreshUsersTab();
         refreshTableColumns();
     }
 
     public void removeUser(String userName) {
         options.removeUser(userName);
+        SessionValidator.clearCache();
+        refreshUsersTab();
         refreshTableColumns();
     }
 
     /**
-     * Renames a user across all stored results.
-     *
-     * @param oldName The current user name.
-     * @param newName The new user name.
+     * Re-tests a single result by re-running the authorization test on its original message.
+     * The result is updated in place with new test data.
      */
+    public void retest(AuthorizationResult oldResult) {
+        if (oldResult == null || oldResult.getOriginalMessage() == null) {
+            LOGGER.warn("Cannot re-test null result or result with no original message");
+            return;
+        }
+        if (isQueueFull()) {
+            LOGGER.warn("Testing queue full, cannot re-test {}", oldResult.getUrl());
+            return;
+        }
+
+        long generation = resultsGeneration.get();
+        long epoch = stopEpoch.get();
+        try {
+            threadPool.submit(() -> {
+                if (epoch != stopEpoch.get()) {
+                    return;
+                }
+                try {
+                    List<AuthCredentials> userSnapshot = new ArrayList<>(options.getUsers());
+                    boolean testUnauth = options.isTestUnauthenticated();
+                    List<EnforcementDetectorRule> unauthRules = new ArrayList<>(options.getUnauthDetectorRules());
+                    boolean andLogic = options.isUseAndLogic();
+                    List<String> authHeadersToStrip = new ArrayList<>(options.getAuthHeadersToStrip());
+                    List<String> authHeaderRegexToStrip = new ArrayList<>(options.getAuthHeaderRegexToStrip());
+                    int maxMessageSize = options.getMaxMessageSize();
+                    int bodySimilarityThreshold = options.getBodySimilarityThreshold();
+                    List<Pattern> bodyStripRegexes = parseStripRegexes(options.getBodyStripRegexes());
+                    boolean replaceDynamicTokens = options.isReplaceDynamicTokens();
+                    boolean useZapUsers = options.isUseZapUsers();
+                    List<AccessMatrixRule> matrixRules = new ArrayList<>(options.getAccessMatrixRules());
+
+                    AuthorizationResult newResult = tester.testRequest(
+                            oldResult.getOriginalMessage(),
+                            userSnapshot,
+                            testUnauth,
+                            unauthRules,
+                            andLogic,
+                            authHeadersToStrip,
+                            authHeaderRegexToStrip,
+                            maxMessageSize,
+                            bodySimilarityThreshold,
+                            bodyStripRegexes,
+                            replaceDynamicTokens,
+                            useZapUsers,
+                            RunPolicy.unlimited());
+
+                    if (newResult != null) {
+                        AccessMatrixEvaluator.apply(newResult, matrixRules);
+                        newResult.setId(oldResult.getId());
+                        // Keep the review work of the tester.
+                        newResult.setManualVerdict(oldResult.getManualVerdict());
+                        newResult.setNotes(oldResult.getNotes());
+                        boolean replaced = false;
+                        synchronized (resultsLock) {
+                            if (generation != resultsGeneration.get()) {
+                                return;
+                            }
+                            for (int i = 0; i < results.size(); i++) {
+                                if (results.get(i).getId() == oldResult.getId()) {
+                                    results.set(i, newResult);
+                                    replaced = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (replaced && hasView() && mainPanel != null) {
+                            javax.swing.SwingUtilities.invokeLater(() -> mainPanel.updateResult(newResult));
+                        }
+                        if (newResult.getWorstStatus() == EnforcementStatus.BYPASSED
+                                && options.isEnableAlerts()) {
+                            AlertRaiser.raiseAuthorizationBypass(
+                                    newResult.getOriginalMessage(), newResult, "Retest");
+                        }
+
+                        LOGGER.info("Re-test completed for URL: {}", newResult.getUrl());
+                    }
+                } catch (Exception e) {
+                    LOGGER.error("Error re-testing result for URL: {}", oldResult.getUrl(), e);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            LOGGER.warn("Testing queue full, cannot re-test {}", oldResult.getUrl());
+        }
+    }
+
+    /** Renames a user across all stored results. */
     public void renameUser(String oldName, String newName) {
+        if (oldName == null || newName == null) {
+            return;
+        }
         for (AuthorizationResult result : results) {
             result.renameUser(oldName, newName);
         }
-        // The table will refresh automatically when notified
     }
 
     public void refreshTableColumns() {
         if (hasView() && mainPanel != null) {
             javax.swing.SwingUtilities.invokeLater(() -> mainPanel.refreshTableColumns());
+        }
+    }
+
+    public void refreshUsersTab() {
+        if (hasView() && mainPanel != null) {
+            javax.swing.SwingUtilities.invokeLater(() -> mainPanel.refreshUsersTab());
         }
     }
 
@@ -426,200 +860,190 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
     }
 
     /**
-     * Tests all URLs currently in the Site Tree that are within scope.
-     * This enables one-click full application testing.
-     *
-     * @param inScopeOnly If true, only test in-scope URLs.
-     * @return The number of URLs queued for testing.
+     * Tests all unique HTTP messages currently in the Site Tree that are within scope.
+     * Preserves method, headers, and request body of each captured request.
      */
     public int testAllInScopeUrls(boolean inScopeOnly) {
         return testAllInScopeUrls(inScopeOnly, null);
     }
 
-    /**
-     * Tests all URLs currently in the Site Tree that are within scope.
-     *
-     * @param inScopeOnly If true, only test in-scope URLs.
-     * @param completionCallback Called when the full test completes or is cancelled.
-     * @return The number of URLs queued for testing.
-     */
     public int testAllInScopeUrls(boolean inScopeOnly, Runnable completionCallback) {
-        if (fullTestRunning) {
-            LOGGER.warn("Full application test already running");
-            return 0;
-        }
-
-        List<String> urls = inScopeOnly ? SiteTreeUtils.getInScopeUrls() : SiteTreeUtils.getAllUrls();
-
-        if (urls.isEmpty()) {
-            LOGGER.warn("No URLs found in Site Tree{}", inScopeOnly ? " (in scope)" : "");
-            return 0;
-        }
-
-        fullTestRunning = true;
-        fullTestCancelled = false;
-        fullTestTotal.set(urls.size());
-        fullTestCompleted.set(0);
-        fullTestProgress.set(0);
-        fullTestCompletionCallback = completionCallback;
-
-        LOGGER.info("Starting full application test for {} URLs{}", urls.size(), inScopeOnly ? " (in scope)" : "");
-
-        final java.util.concurrent.atomic.AtomicInteger submittedCount = new java.util.concurrent.atomic.AtomicInteger(0);
-
-        for (String urlString : urls) {
-            if (fullTestCancelled) {
-                LOGGER.info("Full application test cancelled by user");
-                break;
-            }
-
-            try {
-                final String url = urlString;
-                
-                threadPool.submit(() -> {
-                    try {
-                        org.apache.commons.httpclient.URI uri = 
-                            new org.apache.commons.httpclient.URI(url, true);
-                        HttpMessage msg = new HttpMessage(uri);
-                        msg.getRequestHeader().setMethod("GET");
-                        msg.getRequestHeader().setURI(uri);
-
-                        HttpSender sender = new HttpSender(HttpSender.MANUAL_REQUEST_INITIATOR);
-                        sender.sendAndReceive(msg);
-
-                        processMessage(msg);
-                        
-                    } catch (Exception e) {
-                        LOGGER.error("Error testing URL: {}", url, e);
-                    } finally {
-                        fullTestCompleted.incrementAndGet();
-                        fullTestProgress.set((int)((fullTestCompleted.get() * 100.0) / fullTestTotal.get()));
-                        checkFullTestCompletion();
-                    }
-                });
-                submittedCount.incrementAndGet();
-
-            } catch (Exception e) {
-                LOGGER.error("Failed to create message for URL: {}", urlString, e);
-                fullTestCompleted.incrementAndGet();
-                checkFullTestCompletion();
-            }
-        }
-
-        return urls.size();
+        List<HttpMessage> messages = inScopeOnly
+                ? SiteTreeUtils.getAllMessages(true)
+                : SiteTreeUtils.getAllMessages(false);
+        return testMessages(
+                messages,
+                options.getFullTestDelayMs(),
+                options.isSafeMethodsOnly(),
+                options.isExcludeLogoutPaths(),
+                completionCallback);
     }
 
-    private synchronized void checkFullTestCompletion() {
-        if (fullTestRunning && fullTestCompleted.get() >= fullTestTotal.get()) {
-            fullTestRunning = false;
-            if (fullTestCompletionCallback != null) {
+    /**
+     * Runs a full test over an explicit, selected list of Site Tree requests.
+     */
+    public int testMessages(
+            List<HttpMessage> messages,
+            int delayMs,
+            boolean safeMethodsOnlyOverride,
+            boolean excludeLogoutPathsOverride,
+            Runnable completionCallback) {
+        if (messages == null || messages.isEmpty()) {
+            return 0;
+        }
+        synchronized (fullTestLock) {
+            if (fullTestRunning) {
+                LOGGER.warn("Full application test already running");
+                return 0;
+            }
+            fullTestRunning = true;
+            fullTestCancelled = false;
+            fullTestTotal.set(messages.size());
+            fullTestCompleted.set(0);
+            fullTestProgress.set(0);
+            fullTestCompletionCallback = completionCallback;
+        }
+
+        LOGGER.info("Starting full application test for {} selected requests", messages.size());
+
+        final long generation = resultsGeneration.get();
+        final int delay = Math.max(0, Math.min(5000, delayMs));
+        try {
+            threadPool.submit(() -> runFullTest(
+                    messages,
+                    generation,
+                    delay,
+                    safeMethodsOnlyOverride,
+                    excludeLogoutPathsOverride));
+        } catch (RejectedExecutionException e) {
+            LOGGER.warn("Testing queue full, cannot start full application test");
+            synchronized (fullTestLock) {
+                fullTestRunning = false;
+                fullTestTotal.set(0);
+            }
+            return 0;
+        }
+        return messages.size();
+    }
+
+    private void runFullTest(
+            List<HttpMessage> messages,
+            long generation,
+            int delayMs,
+            boolean safeMethodsOnlyOverride,
+            boolean excludeLogoutPathsOverride) {
+        HttpSender sender = new HttpSender(HttpSender.MANUAL_REQUEST_INITIATOR);
+        RunPolicy policy = new RunPolicy(delayMs, options.getMaxRequestsPerRun());
+        int index = 0;
+        try {
+            for (HttpMessage original : messages) {
+                if (fullTestCancelled
+                        || Thread.currentThread().isInterrupted()
+                        || !policy.canSend()) {
+                    if (!policy.canSend()) {
+                        LOGGER.warn("Request budget reached ({}), stopping full test",
+                                policy.getMaxRequests());
+                    }
+                    break;
+                }
+                index++;
                 try {
-                    fullTestCompletionCallback.run();
+                    if (original == null || original.getRequestHeader() == null) {
+                        continue;
+                    }
+                    if (!passesFilters(
+                            original, safeMethodsOnlyOverride, excludeLogoutPathsOverride)) {
+                        continue;
+                    }
+                    HttpMessage baseline = original.cloneAll();
+                    baseline.setUserObject(AuthorizationTester.REPLAY_MARKER);
+                    if (!policy.canSend()) {
+                        break;
+                    }
+                    policy.waitTurn();
+                    AuthorizationTester.send(sender, baseline);
+                    policy.recordResponse(baseline);
+                    processMessage(baseline, generation, policy);
+                } catch (Exception e) {
+                    LOGGER.error("Error testing site tree request: {}",
+                            original != null ? safeUrl(original) : "null", e);
+                } finally {
+                    int completed = fullTestCompleted.incrementAndGet();
+                    int total = fullTestTotal.get();
+                    if (total > 0) {
+                        fullTestProgress.set((int) ((completed * 100.0) / total));
+                    }
+                }
+            }
+        } finally {
+            synchronized (fullTestLock) {
+                fullTestRunning = false;
+            }
+            Runnable callback = fullTestCompletionCallback;
+            fullTestCompletionCallback = null;
+            if (callback != null) {
+                try {
+                    callback.run();
                 } catch (Exception e) {
                     LOGGER.error("Error in full test completion callback", e);
                 }
-                fullTestCompletionCallback = null;
             }
-            LOGGER.info("Full application test completed ({} URLs)", fullTestTotal.get());
+            LOGGER.info("Full application test completed ({}/{} requests, cancelled={})",
+                    fullTestCompleted.get(), fullTestTotal.get(), fullTestCancelled);
         }
     }
 
-    /**
-     * Tests all URLs in the Site Tree (scope-aware).
-     *
-     * @return The number of URLs queued for testing.
-     */
+    /** Tests all URLs in the Site Tree (scope-aware). */
     public int testAllInScopeUrls() {
         return testAllInScopeUrls(true);
     }
 
-    /**
-     * Cancels the running full application test.
-     */
+    /** Cancels the running full application test. */
     public void cancelFullTest() {
         fullTestCancelled = true;
         LOGGER.info("Full application test cancellation requested");
     }
 
-    /**
-     * Checks if a full application test is currently running.
-     *
-     * @return true if test is running, false otherwise.
-     */
     public boolean isFullTestRunning() {
         return fullTestRunning;
     }
 
-    /**
-     * Gets the progress of the current full application test (0-100).
-     *
-     * @return Progress percentage.
-     */
     public int getFullTestProgress() {
         return fullTestProgress.get();
     }
 
-    /**
-     * Gets the total number of URLs to test.
-     *
-     * @return Total URL count.
-     */
     public int getFullTestTotal() {
         return fullTestTotal.get();
     }
 
-    /**
-     * Gets the number of URLs tested so far.
-     *
-     * @return Completed URL count.
-     */
     public int getFullTestCompleted() {
         return fullTestCompleted.get();
     }
 
-    /**
-     * Checks if the full test was cancelled.
-     *
-     * @return true if cancelled, false otherwise.
-     */
     public boolean isFullTestCancelled() {
         return fullTestCancelled;
     }
 
-    /**
-     * Resets full test tracking after completion.
-     */
+    /** Resets full test tracking after completion. */
     public void resetFullTestTracking() {
-        fullTestRunning = false;
-        fullTestCancelled = false;
-        fullTestProgress.set(0);
-        fullTestTotal.set(0);
-        fullTestCompleted.set(0);
+        synchronized (fullTestLock) {
+            fullTestRunning = false;
+            fullTestCancelled = false;
+            fullTestProgress.set(0);
+            fullTestTotal.set(0);
+            fullTestCompleted.set(0);
+            fullTestCompletionCallback = null;
+        }
     }
 
-    /**
-     * Checks if any contexts are configured in ZAP.
-     *
-     * @return true if contexts exist, false otherwise.
-     */
     public boolean hasContexts() {
         return ScopeUtils.hasContexts();
     }
 
-    /**
-     * Gets a description of the current scope configuration.
-     *
-     * @return Scope description string.
-     */
     public String getScopeDescription() {
         return ScopeUtils.getScopeDescription();
     }
 
-    /**
-     * Gets a summary of the Site Tree contents.
-     *
-     * @return Summary string.
-     */
     public String getSiteTreeSummary() {
         return SiteTreeUtils.getSiteTreeSummary();
     }

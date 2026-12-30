@@ -25,14 +25,43 @@ import org.parosproxy.paros.network.HttpMessage;
 /** Data model holding the result of authorization testing for a single intercepted request. */
 public class AuthorizationResult {
 
+    /** Manual review verdict assigned by the tester. */
+    public enum ReviewVerdict {
+        NONE(""),
+        CONFIRMED("Confirmed"),
+        FALSE_POSITIVE("False Positive"),
+        NEEDS_REVIEW("Needs Review");
+
+        private final String displayText;
+
+        ReviewVerdict(String displayText) {
+            this.displayText = displayText;
+        }
+
+        public String getDisplayText() {
+            return displayText;
+        }
+
+        @Override
+        public String toString() {
+            return displayText;
+        }
+    }
+
     private int id;
     private final String method;
     private final String url;
     private final HttpMessage originalMessage;
     private final int originalResponseLength;
+    private final int originalStatusCode;
+    private long timestamp;
+    private volatile ReviewVerdict manualVerdict = ReviewVerdict.NONE;
+    private volatile String notes = "";
 
     private HttpMessage unauthenticatedMessage;
     private EnforcementStatus unauthenticatedStatus;
+    private DetectionOutcome.Confidence unauthenticatedConfidence = DetectionOutcome.Confidence.UNKNOWN;
+    private String unauthenticatedReasons = "";
 
     private final Map<String, UserTestResult> userResults;
 
@@ -40,12 +69,41 @@ public class AuthorizationResult {
     public static class UserTestResult {
         private String userName;
         private final HttpMessage modifiedMessage;
-        private final EnforcementStatus status;
+        private volatile EnforcementStatus status;
+        private final int responseLength;
+        private final int statusCode;
+        private DetectionOutcome.Confidence confidence = DetectionOutcome.Confidence.UNKNOWN;
+        private String reasonCodes = "";
 
         public UserTestResult(String userName, HttpMessage modifiedMessage, EnforcementStatus status) {
+            this(userName, modifiedMessage, status, responseLength(modifiedMessage), statusCode(modifiedMessage));
+        }
+
+        public UserTestResult(
+                String userName,
+                HttpMessage modifiedMessage,
+                EnforcementStatus status,
+                int responseLength,
+                int statusCode) {
             this.userName = userName;
             this.modifiedMessage = modifiedMessage;
             this.status = status;
+            this.responseLength = responseLength;
+            this.statusCode = statusCode;
+        }
+
+        private static int responseLength(HttpMessage msg) {
+            if (msg == null || msg.getResponseBody() == null) {
+                return 0;
+            }
+            return msg.getResponseBody().length();
+        }
+
+        private static int statusCode(HttpMessage msg) {
+            if (msg == null || msg.getResponseHeader() == null) {
+                return 0;
+            }
+            return msg.getResponseHeader().getStatusCode();
         }
 
         public String getUserName() {
@@ -63,6 +121,35 @@ public class AuthorizationResult {
         public EnforcementStatus getStatus() {
             return status;
         }
+
+        /** Changes the verdict, for example when the access matrix permits the access. */
+        public void setStatus(EnforcementStatus status) {
+            this.status = status;
+        }
+
+        public int getResponseLength() {
+            return responseLength;
+        }
+
+        public int getStatusCode() {
+            return statusCode;
+        }
+
+        public DetectionOutcome.Confidence getConfidence() {
+            return confidence;
+        }
+
+        public void setConfidence(DetectionOutcome.Confidence confidence) {
+            this.confidence = confidence != null ? confidence : DetectionOutcome.Confidence.UNKNOWN;
+        }
+
+        public String getReasonCodes() {
+            return reasonCodes;
+        }
+
+        public void setReasonCodes(String reasonCodes) {
+            this.reasonCodes = reasonCodes != null ? reasonCodes : "";
+        }
     }
 
     public AuthorizationResult(
@@ -72,6 +159,11 @@ public class AuthorizationResult {
         this.url = url;
         this.originalMessage = originalMessage;
         this.originalResponseLength = originalResponseLength;
+        this.originalStatusCode =
+                originalMessage != null && originalMessage.getResponseHeader() != null
+                        ? originalMessage.getResponseHeader().getStatusCode()
+                        : 0;
+        this.timestamp = System.currentTimeMillis();
         this.userResults = new LinkedHashMap<>();
     }
 
@@ -99,6 +191,39 @@ public class AuthorizationResult {
         return originalResponseLength;
     }
 
+    public int getOriginalStatusCode() {
+        return originalStatusCode;
+    }
+
+    public long getTimestamp() {
+        return timestamp;
+    }
+
+    public void setTimestamp(long timestamp) {
+        this.timestamp = timestamp;
+    }
+
+    public ReviewVerdict getManualVerdict() {
+        return manualVerdict;
+    }
+
+    public void setManualVerdict(ReviewVerdict manualVerdict) {
+        this.manualVerdict = manualVerdict != null ? manualVerdict : ReviewVerdict.NONE;
+    }
+
+    public String getNotes() {
+        return notes;
+    }
+
+    public void setNotes(String notes) {
+        this.notes = notes != null ? notes : "";
+    }
+
+    /** Normalised endpoint template (method + path with dynamic IDs collapsed). */
+    public String getEndpointKey() {
+        return EndpointUtils.endpointKey(method, url);
+    }
+
     public HttpMessage getUnauthenticatedMessage() {
         return unauthenticatedMessage;
     }
@@ -115,7 +240,24 @@ public class AuthorizationResult {
         this.unauthenticatedStatus = unauthenticatedStatus;
     }
 
-    public void addUserResult(UserTestResult result) {
+    public DetectionOutcome.Confidence getUnauthenticatedConfidence() {
+        return unauthenticatedConfidence;
+    }
+
+    public void setUnauthenticatedConfidence(DetectionOutcome.Confidence confidence) {
+        this.unauthenticatedConfidence =
+                confidence != null ? confidence : DetectionOutcome.Confidence.UNKNOWN;
+    }
+
+    public String getUnauthenticatedReasons() {
+        return unauthenticatedReasons;
+    }
+
+    public void setUnauthenticatedReasons(String reasons) {
+        this.unauthenticatedReasons = reasons != null ? reasons : "";
+    }
+
+    public synchronized void addUserResult(UserTestResult result) {
         userResults.put(result.getUserName(), result);
     }
 
@@ -126,34 +268,57 @@ public class AuthorizationResult {
     /** Returns the worst-case enforcement status across all tests, ignoring DISABLED/SKIPPED. */
     public EnforcementStatus getWorstStatus() {
         EnforcementStatus worst = null;
+        boolean sawSkipped = false;
 
-        if (unauthenticatedStatus != null
-                && unauthenticatedStatus != EnforcementStatus.DISABLED
-                && unauthenticatedStatus != EnforcementStatus.SKIPPED) {
-            worst = unauthenticatedStatus;
+        if (unauthenticatedStatus != null) {
+            if (unauthenticatedStatus == EnforcementStatus.SKIPPED) {
+                sawSkipped = true;
+            } else if (unauthenticatedStatus != EnforcementStatus.DISABLED) {
+                worst = unauthenticatedStatus;
+            }
         }
 
         for (UserTestResult r : userResults.values()) {
             EnforcementStatus s = r.getStatus();
-            if (s == EnforcementStatus.DISABLED || s == EnforcementStatus.SKIPPED) {
+            if (s == EnforcementStatus.DISABLED) {
+                continue;
+            }
+            if (s == EnforcementStatus.SKIPPED) {
+                sawSkipped = true;
                 continue;
             }
             worst = worst == null ? s : worseOf(worst, s);
         }
 
-        // No real tests ran (all users disabled/skipped)
-        return worst != null ? worst : EnforcementStatus.DISABLED;
+        if (worst != null) {
+            return worst;
+        }
+        return sawSkipped ? EnforcementStatus.SKIPPED : EnforcementStatus.DISABLED;
     }
 
     private static EnforcementStatus worseOf(EnforcementStatus a, EnforcementStatus b) {
-        // BYPASSED is worst, then UNDETERMINED, then ENFORCED
-        if (a == EnforcementStatus.BYPASSED || b == EnforcementStatus.BYPASSED) {
-            return EnforcementStatus.BYPASSED;
+        return rank(a) >= rank(b) ? a : b;
+    }
+
+    private static int rank(EnforcementStatus status) {
+        if (status == null) {
+            return -1;
         }
-        if (a == EnforcementStatus.UNDETERMINED || b == EnforcementStatus.UNDETERMINED) {
-            return EnforcementStatus.UNDETERMINED;
+        switch (status) {
+            case BYPASSED:
+                return 5;
+            case INVALID_SESSION:
+                return 4;
+            case UNDETERMINED:
+                return 3;
+            case ENFORCED:
+                return 2;
+            case SKIPPED:
+                return 1;
+            case DISABLED:
+            default:
+                return 0;
         }
-        return EnforcementStatus.ENFORCED;
     }
 
     /**
@@ -162,7 +327,7 @@ public class AuthorizationResult {
      * @param oldName The current user name.
      * @param newName The new user name.
      */
-    public void renameUser(String oldName, String newName) {
+    public synchronized void renameUser(String oldName, String newName) {
         UserTestResult result = userResults.get(oldName);
         if (result != null) {
             result.setUserName(newName);

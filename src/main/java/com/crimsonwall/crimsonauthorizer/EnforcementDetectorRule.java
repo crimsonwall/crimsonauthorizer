@@ -57,8 +57,9 @@ public class EnforcementDetectorRule {
         this(type, pattern, enabled, false);
     }
 
-    public EnforcementDetectorRule(RuleType type, String pattern, boolean enabled, boolean regexCaseSensitive) {
-        this.type = type;
+    public EnforcementDetectorRule(
+            RuleType type, String pattern, boolean enabled, boolean regexCaseSensitive) {
+        this.type = type != null ? type : RuleType.BODY_CONTAINS;
         this.pattern = pattern != null ? pattern : "";
         this.enabled = enabled;
         this.regexCaseSensitive = regexCaseSensitive;
@@ -69,7 +70,8 @@ public class EnforcementDetectorRule {
     }
 
     public void setType(RuleType type) {
-        this.type = type;
+        this.type = type != null ? type : RuleType.BODY_CONTAINS;
+        this.compiledRegex = null;
     }
 
     public String getPattern() {
@@ -100,7 +102,7 @@ public class EnforcementDetectorRule {
 
     /** Gets the compiled regex pattern, compiling on first access. Returns null if pattern is invalid. */
     public Pattern getCompiledRegex() {
-        if (compiledRegex == null && isRegexType()) {
+        if (isRegexType() && (compiledRegex == null || !compiledRegex.pattern().equals(pattern))) {
             try {
                 int flags = Pattern.DOTALL;
                 if (!regexCaseSensitive) {
@@ -111,7 +113,7 @@ public class EnforcementDetectorRule {
                 return null;
             }
         }
-        return compiledRegex;
+        return isRegexType() ? compiledRegex : null;
     }
 
     /** Validates that the current pattern is a valid regex (for regex-type rules). */
@@ -134,6 +136,10 @@ public class EnforcementDetectorRule {
                 || type == RuleType.BODY_NOT_REGEX
                 || type == RuleType.FULL_RESPONSE_REGEX
                 || type == RuleType.FULL_RESPONSE_NOT_REGEX;
+    }
+
+    public EnforcementDetectorRule copy() {
+        return new EnforcementDetectorRule(type, pattern, enabled, regexCaseSensitive);
     }
 
     @Override

@@ -20,19 +20,20 @@ package com.crimsonwall.crimsonauthorizer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
-import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Set;
+import java.util.Map;
 import javax.swing.tree.DefaultMutableTreeNode;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.parosproxy.paros.model.HistoryReference;
 import org.parosproxy.paros.model.Model;
 import org.parosproxy.paros.model.Session;
+import org.parosproxy.paros.model.SiteNode;
 import org.parosproxy.paros.network.HttpMessage;
 
 /**
- * Utility class for extracting URLs from ZAP's Site Tree at runtime.
- * Uses reflection to avoid compile-time dependencies.
+ * Utility class for extracting HTTP messages and URLs from ZAP's Site Tree at runtime.
  */
 public class SiteTreeUtils {
 
@@ -43,37 +44,24 @@ public class SiteTreeUtils {
     }
 
     /**
-     * Gets all unique URLs from the Site Tree using reflection.
+     * Gets all unique URLs from the Site Tree.
      *
      * @return List of unique URLs, or empty list if Site Tree not accessible.
      */
     public static List<String> getAllUrls() {
-        try {
-            Model model = Model.getSingleton();
-            if (model == null) return Collections.emptyList();
-            Session session = model.getSession();
-            if (session == null) return Collections.emptyList();
-
-            Object siteMap = ReflectionUtils.invokeMethod(session, "getSiteTree");
-            if (siteMap == null) return Collections.emptyList();
-
-            Object rootNode = ReflectionUtils.invokeMethod(siteMap, "getRoot");
-            if (rootNode == null) return Collections.emptyList();
-
-            Set<String> urls = new HashSet<>();
-            traverseNode(rootNode, urls);
-
-            List<String> urlList = new ArrayList<>(urls);
-            Collections.sort(urlList);
-
-            LOGGER.info("Extracted {} unique URLs from Site Tree", urlList.size());
-            return urlList;
-
-        } catch (Exception e) {
-            LOGGER.warn("Failed to access Site Tree (may not be available at compile time): {}", e.getMessage());
-            LOGGER.debug("Full error:", e);
-            return Collections.emptyList();
+        List<HttpMessage> messages = getAllMessages(false);
+        List<String> urls = new ArrayList<>();
+        for (HttpMessage msg : messages) {
+            try {
+                String url = msg.getRequestHeader().getURI().toString();
+                if (!urls.contains(url)) {
+                    urls.add(url);
+                }
+            } catch (Exception ignored) {
+            }
         }
+        Collections.sort(urls);
+        return urls;
     }
 
     /**
@@ -82,76 +70,134 @@ public class SiteTreeUtils {
      * @return List of in-scope URLs.
      */
     public static List<String> getInScopeUrls() {
-        List<String> allUrls = getAllUrls();
+        List<HttpMessage> messages = getAllMessages(true);
         List<String> inScope = new ArrayList<>();
-
-        for (String url : allUrls) {
-            if (ScopeUtils.isInScope(url)) {
-                inScope.add(url);
+        for (HttpMessage msg : messages) {
+            try {
+                String url = msg.getRequestHeader().getURI().toString();
+                if (!inScope.contains(url) && ScopeUtils.isInScope(url)) {
+                    inScope.add(url);
+                }
+            } catch (Exception ignored) {
             }
         }
-
-        LOGGER.info("Found {} in-scope URLs", inScope.size());
+        Collections.sort(inScope);
         return inScope;
     }
 
     /**
-     * Gets URL count.
+     * Gets unique HTTP messages from the Site Tree, preserving method, headers and body. Messages
+     * are cloned so callers cannot mutate ZAP's session.
+     *
+     * @param inScopeOnly If true, only messages whose URL is in scope are returned.
      */
-    public static int getUrlCount() {
-        return getAllUrls().size();
+    public static List<HttpMessage> getAllMessages(boolean inScopeOnly) {
+        try {
+            Model model = Model.getSingleton();
+            if (model == null) {
+                return Collections.emptyList();
+            }
+            Session session = model.getSession();
+            if (session == null) {
+                return Collections.emptyList();
+            }
+
+            Object siteMap = ReflectionUtils.invokeMethod(session, "getSiteTree");
+            if (siteMap == null) {
+                return Collections.emptyList();
+            }
+
+            Object rootNode = ReflectionUtils.invokeMethod(siteMap, "getRoot");
+            if (rootNode == null) {
+                return Collections.emptyList();
+            }
+
+            Map<String, HttpMessage> messagesBySignature = new LinkedHashMap<>();
+            traverseNode(rootNode, messagesBySignature, inScopeOnly);
+
+            List<HttpMessage> messages = new ArrayList<>(messagesBySignature.values());
+            LOGGER.info("Extracted {} unique HTTP messages from Site Tree{}",
+                    messages.size(), inScopeOnly ? " (in scope)" : "");
+            return messages;
+
+        } catch (Exception e) {
+            LOGGER.warn("Failed to access Site Tree: {}", e.getMessage());
+            LOGGER.debug("Full error:", e);
+            return Collections.emptyList();
+        }
     }
 
-    /**
-     * Checks if Site Tree has URLs.
-     */
+    /** Gets URL count. */
+    public static int getUrlCount() {
+        return getAllMessages(false).size();
+    }
+
+    /** Checks if Site Tree has URLs. */
     public static boolean hasUrls() {
         return getUrlCount() > 0;
     }
 
-    /**
-     * Gets summary of Site Tree.
-     */
+    /** Gets summary of Site Tree. */
     public static String getSiteTreeSummary() {
-        List<String> allUrls = getAllUrls();
-        int total = allUrls.size();
+        List<HttpMessage> all = getAllMessages(false);
+        int total = all.size();
         if (total == 0) {
             return "No URLs in Site Tree (browse your application first)";
         }
 
         int inScope = 0;
-        for (String url : allUrls) {
-            if (ScopeUtils.isInScope(url)) {
+        for (HttpMessage msg : all) {
+            if (ScopeUtils.isInScope(msg)) {
                 inScope++;
             }
         }
 
         if (inScope == total) {
-            return total + " URLs (all in scope)";
+            return total + " requests (all in scope)";
         }
 
-        return total + " URLs (" + inScope + " in scope)";
+        return total + " requests (" + inScope + " in scope)";
     }
 
-    /**
-     * Traverses site tree nodes via {@code DefaultMutableTreeNode} API.
-     */
-    private static void traverseNode(Object nodeObj, Set<String> urls) {
+    private static void traverseNode(
+            Object nodeObj, Map<String, HttpMessage> messages, boolean inScopeOnly) {
         if (!(nodeObj instanceof DefaultMutableTreeNode)) {
             return;
         }
         DefaultMutableTreeNode node = (DefaultMutableTreeNode) nodeObj;
         try {
+            HttpMessage msg = null;
             Object userObject = node.getUserObject();
             if (userObject instanceof HttpMessage) {
-                HttpMessage msg = (HttpMessage) userObject;
+                msg = (HttpMessage) userObject;
+            }
+            if (msg == null && node instanceof SiteNode) {
+                SiteNode siteNode = (SiteNode) node;
+                HistoryReference ref = siteNode.getHistoryReference();
+                if (ref != null) {
+                    try {
+                        msg = ref.getHttpMessage();
+                    } catch (Exception e) {
+                        LOGGER.debug("Unable to load history message for site node", e);
+                    }
+                }
+            }
+
+            if (msg != null && msg.getRequestHeader() != null) {
                 String url = msg.getRequestHeader().getURI().toString();
-                urls.add(url);
+                if (!inScopeOnly || ScopeUtils.isInScope(url)) {
+                    String signature = RequestSignature.generateSignature(msg, true, null);
+                    if (!signature.isEmpty() && !messages.containsKey(signature)) {
+                        HttpMessage clone = msg.cloneAll();
+                        clone.setUserObject(null);
+                        messages.put(signature, clone);
+                    }
+                }
             }
 
             Enumeration<?> children = node.children();
             while (children.hasMoreElements()) {
-                traverseNode(children.nextElement(), urls);
+                traverseNode(children.nextElement(), messages, inScopeOnly);
             }
         } catch (Exception e) {
             LOGGER.debug("Error traversing node", e);

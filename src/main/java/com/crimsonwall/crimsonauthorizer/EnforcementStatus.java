@@ -21,9 +21,10 @@ package com.crimsonwall.crimsonauthorizer;
 public enum EnforcementStatus {
     ENFORCED("Enforced"),
     BYPASSED("Bypassed"),
-    UNDETERMINED("Not sure"),
+    UNDETERMINED("Undetermined"),
     DISABLED("Disabled"),
-    SKIPPED("Skipped");
+    SKIPPED("Skipped"),
+    INVALID_SESSION("Session Invalid");
 
     private final String displayText;
 

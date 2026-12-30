@@ -5,4 +5,4 @@ pluginManagement {
     }
 }
 
-rootProject.name = "crimsonautorize"
+rootProject.name = "crimsonauthorizer"

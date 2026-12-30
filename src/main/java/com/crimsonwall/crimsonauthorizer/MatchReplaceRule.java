@@ -46,8 +46,13 @@ public class MatchReplaceRule {
         this(target, matchPattern, replacePattern, enabled, false);
     }
 
-    public MatchReplaceRule(ApplyTarget target, String matchPattern, String replacePattern, boolean enabled, boolean regexCaseSensitive) {
-        this.target = target;
+    public MatchReplaceRule(
+            ApplyTarget target,
+            String matchPattern,
+            String replacePattern,
+            boolean enabled,
+            boolean regexCaseSensitive) {
+        this.target = target != null ? target : ApplyTarget.HEADERS_SIMPLE;
         this.matchPattern = matchPattern != null ? matchPattern : "";
         this.replacePattern = replacePattern != null ? replacePattern : "";
         this.enabled = enabled;
@@ -59,7 +64,7 @@ public class MatchReplaceRule {
     }
 
     public void setTarget(ApplyTarget target) {
-        this.target = target;
+        this.target = target != null ? target : ApplyTarget.HEADERS_SIMPLE;
         this.compiledRegex = null;
     }
 
@@ -99,9 +104,11 @@ public class MatchReplaceRule {
 
     /** Gets the compiled regex pattern, compiling on first access. Returns null if pattern is invalid. */
     public Pattern getCompiledRegex() {
-        if (compiledRegex == null && isRegexTarget()) {
+        if (isRegexTarget() && (compiledRegex == null || !compiledRegex.pattern().equals(matchPattern))) {
             try {
-                int flags = Pattern.DOTALL;
+                // A header rule must not match across lines. A body rule can.
+                int flags =
+                        target == ApplyTarget.HEADERS_REGEX ? Pattern.MULTILINE : Pattern.DOTALL;
                 if (!regexCaseSensitive) {
                     flags |= Pattern.CASE_INSENSITIVE;
                 }
@@ -110,7 +117,7 @@ public class MatchReplaceRule {
                 return null;
             }
         }
-        return compiledRegex;
+        return isRegexTarget() ? compiledRegex : null;
     }
 
     /** Validates that the current pattern is a valid regex (for regex-type rules). */
@@ -128,6 +135,10 @@ public class MatchReplaceRule {
 
     private boolean isRegexTarget() {
         return target == ApplyTarget.HEADERS_REGEX || target == ApplyTarget.BODY_REGEX;
+    }
+
+    public MatchReplaceRule copy() {
+        return new MatchReplaceRule(target, matchPattern, replacePattern, enabled, regexCaseSensitive);
     }
 
     @Override

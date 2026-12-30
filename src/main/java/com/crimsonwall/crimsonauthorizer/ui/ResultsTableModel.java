@@ -18,7 +18,10 @@
 package com.crimsonwall.crimsonauthorizer.ui;
 
 import java.text.MessageFormat;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,6 +29,7 @@ import javax.swing.table.AbstractTableModel;
 import org.parosproxy.paros.Constant;
 import com.crimsonwall.crimsonauthorizer.AuthCredentials;
 import com.crimsonwall.crimsonauthorizer.AuthorizationResult;
+import com.crimsonwall.crimsonauthorizer.EndpointUtils;
 import com.crimsonwall.crimsonauthorizer.EnforcementStatus;
 
 /** Table model for displaying authorization test results with dynamic columns per user. */
@@ -33,29 +37,42 @@ public class ResultsTableModel extends AbstractTableModel {
 
     private static final long serialVersionUID = 1L;
 
-    private final transient List<AuthorizationResult> results = new ArrayList<>();
+    private final transient List<AuthorizationResult> allResults = new ArrayList<>();
+    private final transient List<AuthorizationResult> displayResults = new ArrayList<>();
+    private final transient Map<AuthorizationResult, Integer> hitCounts = new IdentityHashMap<>();
     private transient List<AuthCredentials> users = new ArrayList<>();
     private boolean testUnauthenticated = true;
-    private int maxResults = 10000; // Default, can be configured
+    private boolean groupByEndpoint = false;
+    private int maxResults = 10000;
+    private final transient SimpleDateFormat timeFormat = new SimpleDateFormat("HH:mm:ss");
 
     private int bypassedCount;
     private int enforcedCount;
     private int undeterminedCount;
+    private int skippedCount;
+    private int disabledCount;
+    private int invalidSessionCount;
 
     /** Fixed column indices. */
     private static final int COL_ID = 0;
-    private static final int COL_METHOD = 1;
-    private static final int COL_URL = 2;
-    private static final int COL_ORIG_LEN = 3;
-    private static final int FIXED_COL_COUNT = 4;
+    private static final int COL_TIME = 1;
+    private static final int COL_METHOD = 2;
+    private static final int COL_URL = 3;
+    private static final int COL_ORIG_STATUS = 4;
+    private static final int COL_ORIG_LEN = 5;
+    private static final int COL_HITS = 6;
+    private static final int COL_VERDICT = 7;
+    private static final int COL_NOTES = 8;
+    private static final int FIXED_COL_COUNT = 9;
 
     public void setUsers(List<AuthCredentials> users) {
-        // Deduplicate users by name using LinkedHashMap to preserve order
         Map<String, AuthCredentials> uniqueUsers = new LinkedHashMap<>();
-        for (AuthCredentials user : users) {
-            String userName = user.getUserName();
-            if (userName != null && !uniqueUsers.containsKey(userName)) {
-                uniqueUsers.put(userName, user);
+        if (users != null) {
+            for (AuthCredentials user : users) {
+                String userName = user.getUserName();
+                if (userName != null && !uniqueUsers.containsKey(userName)) {
+                    uniqueUsers.put(userName, user);
+                }
             }
         }
         this.users = new ArrayList<>(uniqueUsers.values());
@@ -63,20 +80,42 @@ public class ResultsTableModel extends AbstractTableModel {
     }
 
     public void setTestUnauthenticated(boolean testUnauthenticated) {
-        this.testUnauthenticated = testUnauthenticated;
-        fireTableStructureChanged();
+        if (this.testUnauthenticated != testUnauthenticated) {
+            this.testUnauthenticated = testUnauthenticated;
+            fireTableStructureChanged();
+        }
+    }
+
+    public void setGroupByEndpoint(boolean group) {
+        if (this.groupByEndpoint != group) {
+            this.groupByEndpoint = group;
+            rebuildDisplay();
+            fireTableDataChanged();
+        }
+    }
+
+    public boolean isGroupByEndpoint() {
+        return groupByEndpoint;
     }
 
     public void setMaxResults(int maxResults) {
-        this.maxResults = maxResults;
+        this.maxResults = Math.max(1, maxResults);
+        boolean changed = false;
+        while (allResults.size() > this.maxResults) {
+            AuthorizationResult removed = allResults.remove(0);
+            decrementCount(removed.getWorstStatus());
+            changed = true;
+        }
+        if (changed) {
+            rebuildDisplay();
+            fireTableDataChanged();
+        }
     }
 
     @Override
     public int getColumnCount() {
         int count = FIXED_COL_COUNT;
-        // Per user: length + status
         count += users.size() * 2;
-        // Unauthenticated: length + status
         if (testUnauthenticated) {
             count += 2;
         }
@@ -89,12 +128,24 @@ public class ResultsTableModel extends AbstractTableModel {
             switch (column) {
                 case COL_ID:
                     return Constant.messages.getString("crimsonautorize.table.id");
+                case COL_TIME:
+                    return Constant.messages.getString("crimsonautorize.table.time");
                 case COL_METHOD:
                     return Constant.messages.getString("crimsonautorize.table.method");
                 case COL_URL:
                     return Constant.messages.getString("crimsonautorize.table.url");
+                case COL_ORIG_STATUS:
+                    return Constant.messages.getString("crimsonautorize.table.origStatus");
                 case COL_ORIG_LEN:
                     return Constant.messages.getString("crimsonautorize.table.origlen");
+                case COL_HITS:
+                    return Constant.messages.getString("crimsonautorize.table.hits");
+                case COL_VERDICT:
+                    return Constant.messages.getString("crimsonautorize.table.verdict");
+                case COL_NOTES:
+                    return Constant.messages.getString("crimsonautorize.table.notes");
+                default:
+                    break;
             }
         }
 
@@ -111,7 +162,6 @@ public class ResultsTableModel extends AbstractTableModel {
             return MessageFormat.format(pattern, userName);
         }
 
-        // Unauthenticated columns
         int unauthCol = dynamicCol - userCols;
         boolean isStatus = unauthCol % 2 == 1;
         return isStatus
@@ -121,12 +171,15 @@ public class ResultsTableModel extends AbstractTableModel {
 
     @Override
     public int getRowCount() {
-        return results.size();
+        return displayResults.size();
     }
 
     @Override
     public Class<?> getColumnClass(int columnIndex) {
-        if (columnIndex == COL_ID || columnIndex == COL_ORIG_LEN) {
+        if (columnIndex == COL_ID
+                || columnIndex == COL_ORIG_LEN
+                || columnIndex == COL_ORIG_STATUS
+                || columnIndex == COL_HITS) {
             return Integer.class;
         }
         return String.class;
@@ -134,18 +187,33 @@ public class ResultsTableModel extends AbstractTableModel {
 
     @Override
     public Object getValueAt(int rowIndex, int columnIndex) {
-        AuthorizationResult result = results.get(rowIndex);
+        if (rowIndex < 0 || rowIndex >= displayResults.size()) {
+            return "";
+        }
+        AuthorizationResult result = displayResults.get(rowIndex);
 
         if (columnIndex < FIXED_COL_COUNT) {
             switch (columnIndex) {
                 case COL_ID:
                     return result.getId();
+                case COL_TIME:
+                    return timeFormat.format(new Date(result.getTimestamp()));
                 case COL_METHOD:
                     return result.getMethod();
                 case COL_URL:
-                    return truncateUrl(result.getUrl(), 80);
+                    return result.getUrl();
+                case COL_ORIG_STATUS:
+                    return result.getOriginalStatusCode();
                 case COL_ORIG_LEN:
                     return result.getOriginalResponseLength();
+                case COL_HITS:
+                    return hitCounts.getOrDefault(result, 1);
+                case COL_VERDICT:
+                    return result.getManualVerdict().getDisplayText();
+                case COL_NOTES:
+                    return result.getNotes();
+                default:
+                    break;
             }
         }
 
@@ -160,22 +228,16 @@ public class ResultsTableModel extends AbstractTableModel {
             Map<String, AuthorizationResult.UserTestResult> userResults = result.getUserResults();
             AuthorizationResult.UserTestResult userResult = userResults.get(userName);
 
-            if (userResult == null || !user.isEnabled()) {
+            if (userResult == null) {
                 return isStatus ? EnforcementStatus.DISABLED.getDisplayText() : 0;
             }
 
             if (isStatus) {
                 return userResult.getStatus().getDisplayText();
-            } else {
-                if (userResult.getModifiedMessage() != null
-                        && userResult.getModifiedMessage().getResponseBody() != null) {
-                    return userResult.getModifiedMessage().getResponseBody().length();
-                }
-                return 0;
             }
+            return userResult.getResponseLength();
         }
 
-        // Unauthenticated columns
         int unauthCol = dynamicCol - userCols;
         boolean isStatus = unauthCol % 2 == 1;
 
@@ -183,18 +245,20 @@ public class ResultsTableModel extends AbstractTableModel {
             return result.getUnauthenticatedStatus() != null
                     ? result.getUnauthenticatedStatus().getDisplayText()
                     : "";
-        } else {
-            if (result.getUnauthenticatedMessage() != null
-                    && result.getUnauthenticatedMessage().getResponseBody() != null) {
-                return result.getUnauthenticatedMessage().getResponseBody().length();
-            }
-            return 0;
         }
+        if (result.getUnauthenticatedMessage() != null
+                && result.getUnauthenticatedMessage().getResponseBody() != null) {
+            return result.getUnauthenticatedMessage().getResponseBody().length();
+        }
+        return 0;
     }
 
     /** Gets the enforcement status for a specific column, used by the cell renderer. */
     public EnforcementStatus getStatusAt(int rowIndex, int columnIndex) {
-        AuthorizationResult result = results.get(rowIndex);
+        if (rowIndex < 0 || rowIndex >= displayResults.size()) {
+            return null;
+        }
+        AuthorizationResult result = displayResults.get(rowIndex);
 
         if (columnIndex < FIXED_COL_COUNT) {
             return null;
@@ -205,20 +269,22 @@ public class ResultsTableModel extends AbstractTableModel {
 
         if (dynamicCol < userCols) {
             boolean isStatus = dynamicCol % 2 == 1;
-            if (!isStatus) return null;
+            if (!isStatus) {
+                return null;
+            }
 
             int userIndex = dynamicCol / 2;
             AuthCredentials user = users.get(userIndex);
-            if (!user.isEnabled()) return EnforcementStatus.DISABLED;
-
-            String userName = user.getUserName();
-            AuthorizationResult.UserTestResult userResult = result.getUserResults().get(userName);
+            AuthorizationResult.UserTestResult userResult =
+                    result.getUserResults().get(user.getUserName());
             return userResult != null ? userResult.getStatus() : EnforcementStatus.DISABLED;
         }
 
         int unauthCol = dynamicCol - userCols;
         boolean isStatus = unauthCol % 2 == 1;
-        if (!isStatus) return null;
+        if (!isStatus) {
+            return null;
+        }
 
         return result.getUnauthenticatedStatus() != null
                 ? result.getUnauthenticatedStatus()
@@ -226,31 +292,139 @@ public class ResultsTableModel extends AbstractTableModel {
     }
 
     public void addResult(AuthorizationResult result) {
-        // Enforce maximum results limit to prevent memory issues
-        if (results.size() >= maxResults) {
-            decrementCount(results.get(0).getWorstStatus());
-            results.remove(0);
-            fireTableRowsDeleted(0, 0);
+        int trimmed = 0;
+        while (allResults.size() >= maxResults && !allResults.isEmpty()) {
+            AuthorizationResult removed = allResults.remove(0);
+            decrementCount(removed.getWorstStatus());
+            trimmed++;
         }
         incrementCount(result.getWorstStatus());
-        results.add(result);
-        fireTableRowsInserted(results.size() - 1, results.size() - 1);
+        allResults.add(result);
+        if (groupByEndpoint) {
+            rebuildDisplay();
+            fireTableDataChanged();
+            return;
+        }
+        // Report only the changed rows. A full reload would clear the selection.
+        trimmed = Math.min(trimmed, displayResults.size());
+        if (trimmed > 0) {
+            for (int i = 0; i < trimmed; i++) {
+                hitCounts.remove(displayResults.remove(0));
+            }
+            fireTableRowsDeleted(0, trimmed - 1);
+        }
+        displayResults.add(result);
+        hitCounts.put(result, 1);
+        fireTableRowsInserted(displayResults.size() - 1, displayResults.size() - 1);
+    }
+
+    public void replaceAllResults(List<AuthorizationResult> results) {
+        allResults.clear();
+        bypassedCount = 0;
+        enforcedCount = 0;
+        undeterminedCount = 0;
+        skippedCount = 0;
+        disabledCount = 0;
+        invalidSessionCount = 0;
+        if (results != null) {
+            for (AuthorizationResult result : results) {
+                if (result != null) {
+                    allResults.add(result);
+                    incrementCount(result.getWorstStatus());
+                }
+            }
+        }
+        while (allResults.size() > maxResults) {
+            AuthorizationResult removed = allResults.remove(0);
+            decrementCount(removed.getWorstStatus());
+        }
+        rebuildDisplay();
+        fireTableDataChanged();
+    }
+
+    /**
+     * Updates an existing result in place with new test data.
+     *
+     * @param updatedResult The result with updated test data.
+     * @return true if the result was found and updated, false otherwise.
+     */
+    public boolean updateResult(AuthorizationResult updatedResult) {
+        for (int i = 0; i < allResults.size(); i++) {
+            if (allResults.get(i).getId() == updatedResult.getId()) {
+                decrementCount(allResults.get(i).getWorstStatus());
+                incrementCount(updatedResult.getWorstStatus());
+                allResults.set(i, updatedResult);
+                rebuildDisplay();
+                fireTableDataChanged();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Refreshes the model row for an in-place metadata edit (verdict/notes). */
+    public void refreshResultMetadata(AuthorizationResult result) {
+        rebuildDisplay();
+        fireTableDataChanged();
+    }
+
+    private void rebuildDisplay() {
+        displayResults.clear();
+        hitCounts.clear();
+        if (!groupByEndpoint) {
+            displayResults.addAll(allResults);
+            for (AuthorizationResult result : displayResults) {
+                hitCounts.put(result, 1);
+            }
+            return;
+        }
+        Map<String, AuthorizationResult> representatives = new LinkedHashMap<>();
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        for (AuthorizationResult result : allResults) {
+            String key = EndpointUtils.endpointKey(result.getMethod(), result.getUrl());
+            Integer count = counts.get(key);
+            if (count == null) {
+                representatives.put(key, result);
+                counts.put(key, 1);
+            } else {
+                // Keep the most recent result as the representative row
+                representatives.put(key, result);
+                counts.put(key, count + 1);
+            }
+        }
+        for (Map.Entry<String, AuthorizationResult> entry : representatives.entrySet()) {
+            AuthorizationResult representative = entry.getValue();
+            displayResults.add(representative);
+            hitCounts.put(representative, counts.get(entry.getKey()));
+        }
     }
 
     private void incrementCount(EnforcementStatus status) {
+        if (status == null) {
+            return;
+        }
         switch (status) {
             case BYPASSED: bypassedCount++; break;
             case ENFORCED: enforcedCount++; break;
             case UNDETERMINED: undeterminedCount++; break;
+            case SKIPPED: skippedCount++; break;
+            case DISABLED: disabledCount++; break;
+            case INVALID_SESSION: invalidSessionCount++; break;
             default: break;
         }
     }
 
     private void decrementCount(EnforcementStatus status) {
+        if (status == null) {
+            return;
+        }
         switch (status) {
             case BYPASSED: if (bypassedCount > 0) bypassedCount--; break;
             case ENFORCED: if (enforcedCount > 0) enforcedCount--; break;
             case UNDETERMINED: if (undeterminedCount > 0) undeterminedCount--; break;
+            case SKIPPED: if (skippedCount > 0) skippedCount--; break;
+            case DISABLED: if (disabledCount > 0) disabledCount--; break;
+            case INVALID_SESSION: if (invalidSessionCount > 0) invalidSessionCount--; break;
             default: break;
         }
     }
@@ -258,24 +432,36 @@ public class ResultsTableModel extends AbstractTableModel {
     public int getBypassedCount() { return bypassedCount; }
     public int getEnforcedCount() { return enforcedCount; }
     public int getUndeterminedCount() { return undeterminedCount; }
+    public int getSkippedCount() { return skippedCount; }
+    public int getDisabledCount() { return disabledCount; }
+    public int getInvalidSessionCount() { return invalidSessionCount; }
 
     public void clearResults() {
-        results.clear();
+        allResults.clear();
+        displayResults.clear();
+        hitCounts.clear();
         bypassedCount = 0;
         enforcedCount = 0;
         undeterminedCount = 0;
+        skippedCount = 0;
+        disabledCount = 0;
+        invalidSessionCount = 0;
         fireTableDataChanged();
     }
 
     public AuthorizationResult getResultAt(int row) {
-        if (row >= 0 && row < results.size()) {
-            return results.get(row);
+        if (row >= 0 && row < displayResults.size()) {
+            return displayResults.get(row);
         }
         return null;
     }
 
     public List<AuthorizationResult> getAllResults() {
-        return new ArrayList<>(results);
+        return new ArrayList<>(allResults);
+    }
+
+    public int getTotalCount() {
+        return allResults.size();
     }
 
     /**
@@ -292,11 +478,5 @@ public class ResultsTableModel extends AbstractTableModel {
             return users.get(dynamicCol / 2).getUserName();
         }
         return null;
-    }
-
-    private String truncateUrl(String url, int maxLen) {
-        if (url == null) return "";
-        if (url.length() <= maxLen) return url;
-        return url.substring(0, maxLen - 3) + "...";
     }
 }

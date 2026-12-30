@@ -49,7 +49,7 @@ public class InterceptionFilterRule {
     }
 
     public InterceptionFilterRule(FilterType type, String pattern, boolean enabled) {
-        this.type = type;
+        this.type = type != null ? type : FilterType.URL_CONTAINS;
         this.pattern = pattern != null ? pattern : "";
         this.enabled = enabled;
     }
@@ -59,7 +59,7 @@ public class InterceptionFilterRule {
     }
 
     public void setType(FilterType type) {
-        this.type = type;
+        this.type = type != null ? type : FilterType.URL_CONTAINS;
         this.compiledRegex = null;
     }
 
@@ -83,16 +83,21 @@ public class InterceptionFilterRule {
     /** Compiles a regex pattern for regex-type filters, caching the result. */
     public Pattern getCompiledRegex() {
         if (type == FilterType.URL_REGEX || type == FilterType.URL_NOT_REGEX) {
-            if (compiledRegex == null) {
+            if (compiledRegex == null || !compiledRegex.pattern().equals(pattern)) {
                 try {
                     compiledRegex = Pattern.compile(pattern, Pattern.CASE_INSENSITIVE);
                 } catch (PatternSyntaxException e) {
+                    compiledRegex = null;
                     return null;
                 }
             }
             return compiledRegex;
         }
         return null;
+    }
+
+    public InterceptionFilterRule copy() {
+        return new InterceptionFilterRule(type, pattern, enabled);
     }
 
     @Override

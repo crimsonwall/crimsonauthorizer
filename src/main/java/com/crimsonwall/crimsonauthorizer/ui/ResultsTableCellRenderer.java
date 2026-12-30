@@ -43,6 +43,7 @@ public class ResultsTableCellRenderer extends DefaultTableCellRenderer {
     private static final Color COLOR_ENFORCED = DARK ? new Color(30, 60, 90) : new Color(185, 220, 255);
     private static final Color COLOR_DISABLED = DARK ? new Color(60, 60, 60) : new Color(211, 211, 211);
     private static final Color COLOR_SKIPPED = DARK ? new Color(60, 60, 60) : new Color(240, 240, 240);
+    private static final Color COLOR_INVALID_SESSION = DARK ? new Color(90, 30, 90) : new Color(255, 150, 255);
 
     private final ResultsTableModel model;
 
@@ -56,15 +57,23 @@ public class ResultsTableCellRenderer extends DefaultTableCellRenderer {
 
         Component c = super.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, column);
 
+        int modelRow = table.convertRowIndexToModel(row);
+        int modelCol = table.convertColumnIndexToModel(column);
         if (!isSelected) {
-            int modelRow = table.convertRowIndexToModel(row);
-            int modelCol = table.convertColumnIndexToModel(column);
-
             EnforcementStatus status = model.getStatusAt(modelRow, modelCol);
             if (status != null) {
                 c.setBackground(getColorForStatus(status));
             } else {
                 c.setBackground(table.getBackground());
+            }
+        }
+        if (c instanceof javax.swing.JLabel) {
+            javax.swing.JLabel label = (javax.swing.JLabel) c;
+            if (modelCol >= 3 && modelCol <= 8) {
+                label.setToolTipText(value != null ? value.toString() : null);
+            } else {
+                EnforcementStatus status = model.getStatusAt(modelRow, modelCol);
+                label.setToolTipText(status != null ? status.getDisplayText() : null);
             }
         }
 
@@ -84,6 +93,8 @@ public class ResultsTableCellRenderer extends DefaultTableCellRenderer {
                 return COLOR_DISABLED;
             case SKIPPED:
                 return COLOR_SKIPPED;
+            case INVALID_SESSION:
+                return COLOR_INVALID_SESSION;
             default:
                 return null;
         }
