@@ -12,12 +12,23 @@ All notable changes to this add-on will be documented in this file.
 - The status bar shows users without a host, host skips, dropped requests and a missing scope.
 - "Only test URLs in ZAP scope" tests nothing when no scope exists. Allowed hosts still pass.
 - GET requests such as `/api/deleteUser/5` or `?action=deleteUser` are destructive again.
-- Request identifiers and fields that change between two baseline responses do not hide a bypass.
-  A GET or HEAD baseline is sent one more time when bodies differ.
+- Generated values do not hide a bypass. These are times, one-time values and trace identifiers.
+  A GET or HEAD baseline is sent one more time when bodies differ. Live data, such as totals, is
+  compared. A request identifier is removed only when it is a UUID or a long random value.
 - A CSRF token that was not replaced gives no enforced verdict, also when other tokens were replaced.
-- Equal login or challenge pages are undetermined, unless the unauthenticated replay differs.
+- Equal login or challenge pages are undetermined, unless the unauthenticated replay gets a
+  different kind of response. A page with a sign-out link is normal content.
 - "Add user from request" also copies headers with "key" or "secret" in the name.
 - The test queue has a size limit in bytes.
+- The add-on loads in the ZAP desktop app. It failed at start with a `StackOverflowError`.
+- The Settings tab and the result columns show the stored options after start. They showed
+  default values, and "Save" could replace your settings.
+- A full test does not start when no scope and no allowed host exist. The API returns an error.
+- The status bar counts requests that were not tested because they look destructive.
+- A request that was dropped for queue size is tested when you send it again.
+- A host edit and a running test cannot add a second host to a user.
+- A header-strip pattern with a comma, such as `{1,3}`, is not split after a restart. Saved
+  settings of the old form are still read.
 
 ## [1.1.1] - 2026-12-30
 

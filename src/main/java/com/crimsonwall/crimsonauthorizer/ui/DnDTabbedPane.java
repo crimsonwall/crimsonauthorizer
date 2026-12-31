@@ -183,6 +183,12 @@ public final class DnDTabbedPane extends JTabbedPane {
                     }
                 };
 
+        // Drag and drop needs a display. Without one, the tabs stay in a fixed order.
+        // Tests build the panels without a display.
+        if (java.awt.GraphicsEnvironment.isHeadless()) {
+            return;
+        }
+
         final DragSource dragSource = DragSource.getDefaultDragSource();
         dragSource.createDefaultDragGestureRecognizer(
                 this, DnDConstants.ACTION_MOVE, new DragGestureListener() {

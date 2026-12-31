@@ -238,6 +238,12 @@ public final class CrimsonAutorizeAPI extends ApiImplementor {
                     boolean inScopeOnly = params.has("inScopeOnly")
                             ? getBooleanParam(params, "inScopeOnly")
                             : true;
+                    // Tell the caller why nothing can be tested.
+                    if (extension.isScopeMissing()) {
+                        throw new ApiException(
+                                ApiException.Type.BAD_EXTERNAL_DATA,
+                                "No scope and no allowed host are set, so nothing is tested");
+                    }
                     int count = extension.testAllInScopeUrls(inScopeOnly);
                     Map<String, String> result = new HashMap<>();
                     result.put("urlsQueued", String.valueOf(count));

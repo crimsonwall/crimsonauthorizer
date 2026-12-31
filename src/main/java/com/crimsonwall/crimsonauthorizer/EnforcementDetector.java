@@ -29,6 +29,12 @@ public class EnforcementDetector {
     /** Reason for equal content that looks like a login page or a challenge page. */
     public static final String SAME_BLOCK_PAGE = "SAME_CONTENT_LOOKS_LIKE_BLOCK_PAGE";
 
+    /** A link or form that ends the session. The word alone is not sufficient. */
+    private static final Pattern SIGN_OUT_LINK =
+            Pattern.compile(
+                    "(?:href|action)\\s*=\\s*[\"']?[^\"'>\\s]*(?:log|sign)[-_]?(?:out|off)",
+                    Pattern.CASE_INSENSITIVE);
+
     public static EnforcementStatus detect(
             HttpMessage original,
             HttpMessage test,
@@ -75,8 +81,8 @@ public class EnforcementDetector {
                     "NETWORK_ERROR");
         }
 
-        ResponseClassifier.ResponseClass origClass = ResponseClassifier.classify(original);
-        ResponseClassifier.ResponseClass testClass = ResponseClassifier.classify(test);
+        ResponseClassifier.ResponseClass origClass = classify(original);
+        ResponseClassifier.ResponseClass testClass = classify(test);
         // Equal content that looks like a block page can be protected content. Do not decide
         // here. The caller can compare it with the unauthenticated replay.
         if (isSameContent(original, test, origStatus, testStatus)
@@ -234,6 +240,21 @@ public class EnforcementDetector {
                 && original.getResponseBody() != null
                 && test.getResponseBody() != null
                 && original.getResponseBody().toString().equals(test.getResponseBody().toString());
+    }
+
+    // A 2xx page with a sign-out link is content of a signed-in user. A password field or the
+    // word "captcha" on it does not make it a login page or a challenge page.
+    static ResponseClassifier.ResponseClass classify(HttpMessage msg) {
+        ResponseClassifier.ResponseClass result = ResponseClassifier.classify(msg);
+        int status = msg.getResponseHeader().getStatusCode();
+        if (status >= 200
+                && status < 300
+                && (result == ResponseClassifier.ResponseClass.LOGIN_PAGE
+                        || result == ResponseClassifier.ResponseClass.WAF_CHALLENGE)
+                && SIGN_OUT_LINK.matcher(msg.getResponseBody().toString()).find()) {
+            return ResponseClassifier.ResponseClass.SUCCESS;
+        }
+        return result;
     }
 
     // A page with a sign-out link belongs to a signed-in user. It is not a login page.

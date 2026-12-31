@@ -296,8 +296,11 @@ public class AuthCredentials {
         this.validationEnabled = validationEnabled;
     }
 
-    /** Copies all mutable fields from another credentials object. */
-    public void copyFrom(AuthCredentials other) {
+    /**
+     * Copies all mutable fields from another credentials object. It is synchronized, so a test
+     * worker cannot bind a host while the host list is empty for a moment.
+     */
+    public synchronized void copyFrom(AuthCredentials other) {
         if (other == null || other == this) {
             return;
         }

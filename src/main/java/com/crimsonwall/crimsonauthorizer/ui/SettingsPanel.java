@@ -225,9 +225,14 @@ public final class SettingsPanel extends JPanel {
     }
 
     public void refreshInfo() {
+        updateSiteLabels();
+        updateProgressUi();
+    }
+
+    // Shows the current scope and Site Tree. It must not call updateProgressUi().
+    private void updateSiteLabels() {
         scopeLabel.setText(extension.getScopeDescription());
         siteTreeLabel.setText(extension.getSiteTreeSummary());
-        updateProgressUi();
     }
 
     public void loadFromOptions() {
@@ -306,6 +311,15 @@ public final class SettingsPanel extends JPanel {
                     JOptionPane.INFORMATION_MESSAGE);
             return;
         }
+        // Without a scope, every request is rejected. Say so, and do not start.
+        if (extension.isScopeMissing()) {
+            JOptionPane.showMessageDialog(
+                    this,
+                    Constant.messages.getString("crimsonautorize.fulltest.error.noScope"),
+                    Constant.messages.getString("crimsonautorize.fulltest.dialog.title"),
+                    JOptionPane.WARNING_MESSAGE);
+            return;
+        }
         List<HttpMessage> messages = com.crimsonwall.crimsonauthorizer.SiteTreeUtils.getAllMessages(false);
         if (!messages.isEmpty()
                 && (extension.getOptions().isProbeSafeMethods()
@@ -355,7 +369,7 @@ public final class SettingsPanel extends JPanel {
         javax.swing.SwingUtilities.invokeLater(() -> {
             progressTimer.stop();
             progressTimerRunning = false;
-            updateProgressUi();
+            refreshInfo();
             progressLabel.setText(extension.isFullTestCancelled()
                     ? Constant.messages.getString(
                             "crimsonautorize.fulltest.status.cancelled",
@@ -388,9 +402,8 @@ public final class SettingsPanel extends JPanel {
         if (!running && progressTimerRunning) {
             progressTimer.stop();
             progressTimerRunning = false;
-        }
-        if (!running) {
-            refreshInfo();
+            // The test stopped now. The Site Tree can be different.
+            updateSiteLabels();
         }
     }
 }

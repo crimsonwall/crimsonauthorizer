@@ -174,6 +174,13 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
         add(mainTabs, BorderLayout.CENTER);
     }
 
+    /** Shows the stored options. ZAP loads them after it builds this panel. */
+    public void loadFromOptions() {
+        settingsPanel.loadFromOptions();
+        refreshTableColumns();
+        coveragePanel.refresh();
+    }
+
     /** Switches to the Users tab. */
     public void selectUsersTab() {
         mainTabs.setSelectedComponent(configurationPanel);
@@ -1140,6 +1147,11 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
             warnings.add(Constant.messages.getString(
                     "crimsonautorize.warning.hostSkips",
                     String.valueOf(extension.getHostSkips())));
+        }
+        if (extension.getDestructiveSkips() > 0) {
+            warnings.add(Constant.messages.getString(
+                    "crimsonautorize.warning.destructiveSkips",
+                    String.valueOf(extension.getDestructiveSkips())));
         }
         if (extension.getDroppedRequests() > 0) {
             warnings.add(Constant.messages.getString(

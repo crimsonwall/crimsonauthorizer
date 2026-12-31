@@ -55,7 +55,10 @@ public class CrimsonAutorizeOptions extends AbstractParam {
     private static final String PROBE_SAFE_METHODS_KEY = BASE_KEY + ".probeSafeMethods";
     private static final String ID_ENUMERATION_RADIUS_KEY = BASE_KEY + ".idEnumerationRadius";
     private static final String AUTH_HEADERS_KEY = BASE_KEY + ".authHeadersToStrip";
+    /** Old key with a comma-separated list. It is only read, then removed at the next save. */
     private static final String AUTH_HEADERS_REGEX_KEY = BASE_KEY + ".authHeaderRegexToStrip";
+    /** One pattern on each line, because a pattern can contain a comma. */
+    private static final String AUTH_HEADERS_REGEX_LINES_KEY = BASE_KEY + ".authHeaderRegexLines";
     private static final String EXCLUDE_EXTENSIONS_KEY = BASE_KEY + ".excludeExtensions";
     private static final String UNAUTH_DETECTOR_RULES_KEY = BASE_KEY + ".unauthDetectorRules";
     private static final String INTERCEPTION_FILTER_RULES_KEY = BASE_KEY + ".interceptionFilterRules";
@@ -191,16 +194,7 @@ public class CrimsonAutorizeOptions extends AbstractParam {
             }
         }
 
-        String regexStr = getConfig().getString(AUTH_HEADERS_REGEX_KEY, DEFAULT_AUTH_HEADERS_REGEX);
-        authHeaderRegexToStrip.clear();
-        if (regexStr != null) {
-            for (String r : regexStr.split(",")) {
-                String trimmed = r.trim();
-                if (!trimmed.isEmpty()) {
-                    authHeaderRegexToStrip.add(trimmed);
-                }
-            }
-        }
+        loadAuthHeaderRegex();
 
         String extensionsStr = getConfig().getString(EXCLUDE_EXTENSIONS_KEY, DEFAULT_EXCLUDE_EXTENSIONS);
         excludeExtensions.clear();
@@ -219,6 +213,50 @@ public class CrimsonAutorizeOptions extends AbstractParam {
         loadUnauthDetectorRules();
         loadInterceptionFilterRules();
         loadAccessMatrixRules();
+    }
+
+    private void loadAuthHeaderRegex() {
+        List<String> patterns;
+        if (getConfig().containsKey(AUTH_HEADERS_REGEX_LINES_KEY)) {
+            patterns =
+                    Arrays.asList(
+                            getConfig().getString(AUTH_HEADERS_REGEX_LINES_KEY, "").split("\n"));
+        } else {
+            patterns =
+                    splitOldRegexList(
+                            getConfig()
+                                    .getString(AUTH_HEADERS_REGEX_KEY, DEFAULT_AUTH_HEADERS_REGEX));
+        }
+        authHeaderRegexToStrip.clear();
+        for (String pattern : patterns) {
+            String trimmed = pattern.trim();
+            if (!trimmed.isEmpty()) {
+                authHeaderRegexToStrip.add(trimmed);
+            }
+        }
+    }
+
+    // Splits the old value at each comma that is not inside {} or []. A comma inside them is a
+    // part of the pattern, for example in "{1,3}".
+    private static List<String> splitOldRegexList(String value) {
+        List<String> patterns = new ArrayList<>();
+        int depth = 0;
+        int start = 0;
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '\\') {
+                i++;
+            } else if (c == '{' || c == '[') {
+                depth++;
+            } else if ((c == '}' || c == ']') && depth > 0) {
+                depth--;
+            } else if (c == ',' && depth == 0) {
+                patterns.add(value.substring(start, i));
+                start = i + 1;
+            }
+        }
+        patterns.add(value.substring(start));
+        return patterns;
     }
 
     private static int clamp(int value, int min, int max) {
@@ -654,7 +692,10 @@ public class CrimsonAutorizeOptions extends AbstractParam {
                 }
             }
         }
-        getConfig().setProperty(AUTH_HEADERS_REGEX_KEY, String.join(",", authHeaderRegexToStrip));
+        getConfig()
+                .setProperty(
+                        AUTH_HEADERS_REGEX_LINES_KEY, String.join("\n", authHeaderRegexToStrip));
+        getConfig().clearProperty(AUTH_HEADERS_REGEX_KEY);
     }
 
     public List<String> getExcludeExtensions() {

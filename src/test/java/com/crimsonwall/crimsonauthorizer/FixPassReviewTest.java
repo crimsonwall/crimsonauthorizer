@@ -160,9 +160,9 @@ class FixPassReviewTest {
     @Test
     void requestIdDoesNotHideABypass() throws Exception {
         HttpMessage original = message("POST", "https://crimsonwall.com/x", "s=CW-admin",
-                "{\"data\":1,\"requestId\":\"CW-a\",\"timestamp\":1}");
+                "{\"data\":1,\"requestId\":\"CW-7f3a9c21d4e8b605\",\"timestamp\":1}");
         AuthorizationResult result = run(original, lowUser(), false, always(200),
-                m -> "{\"data\":1,\"requestId\":\"CW-b\",\"timestamp\":2}");
+                m -> "{\"data\":1,\"requestId\":\"CW-91be44a0c7d2f318\",\"timestamp\":2}");
         assertEquals(EnforcementStatus.BYPASSED,
                 result.getUserResults().get("crimson-low").getStatus());
     }

@@ -379,7 +379,8 @@ public class AuthorizationTester {
     }
 
     // The user got the same block page as the baseline. The page is protected content when the
-    // unauthenticated replay gets something else.
+    // unauthenticated replay gets a different kind of response. Different bytes are not
+    // sufficient, because a challenge page can carry a new identifier each time.
     private static DetectionOutcome resolveBlockPage(
             DetectionOutcome outcome, HttpMessage original, AuthorizationResult result) {
         HttpMessage unauth = result.getUnauthenticatedMessage();
@@ -387,14 +388,22 @@ public class AuthorizationTester {
                 || unauth == null) {
             return outcome;
         }
-        int code = unauth.getResponseHeader().getStatusCode();
-        // A failed or throttled replay shows nothing about access.
-        if (code <= 0 || code == 429 || code >= 500) {
+        ResponseClassifier.ResponseClass unauthClass = EnforcementDetector.classify(unauth);
+        // A failed, throttled or challenged replay shows nothing about access.
+        if (unauthClass == ResponseClassifier.ResponseClass.NETWORK_ERROR
+                || unauthClass == ResponseClassifier.ResponseClass.SERVER_ERROR
+                || unauthClass == ResponseClassifier.ResponseClass.RATE_LIMITED
+                || unauthClass == ResponseClassifier.ResponseClass.WAF_CHALLENGE) {
             return outcome;
         }
-        if (code == original.getResponseHeader().getStatusCode()
-                && unauth.getResponseBody().toString()
-                        .equals(original.getResponseBody().toString())) {
+        boolean sameStatus =
+                unauth.getResponseHeader().getStatusCode()
+                        == original.getResponseHeader().getStatusCode();
+        // The same status and the same kind of page show no access check.
+        if (sameStatus
+                && (unauthClass == EnforcementDetector.classify(original)
+                        || unauth.getResponseBody().toString()
+                                .equals(original.getResponseBody().toString()))) {
             return outcome;
         }
         return new DetectionOutcome(

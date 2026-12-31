@@ -306,6 +306,9 @@ The plugin raises a ZAP alert when the worst status across all tests is **BYPASS
 - Automatic CSRF token replacement requires either token headers/cookies in the user's configured credentials or a validation/token source URL per user
 - With "Only test URLs in ZAP scope" enabled (default), nothing is tested until a context include rule or an allowed host exists
 - A GET request with a word such as delete, remove, destroy or revoke in its path or query is destructive. It is not replayed by default
+- The status bar counts requests that were not tested because they look destructive
+- A full test does not start when "only in scope" is on and no scope or allowed host exists
+- Live data that changes on each request, such as totals, gives an undetermined result. Check it by hand
 - When a replay body differs from a GET or HEAD baseline, the add-on sends the baseline request one more time with the original credentials
 
 ## License

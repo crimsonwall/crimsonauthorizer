@@ -114,6 +114,9 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
     /** User tests that did not run because the host was not allowed for the user. */
     private final AtomicInteger hostSkips = new AtomicInteger();
 
+    /** Requests that were not tested because they look destructive. */
+    private final AtomicInteger destructiveSkips = new AtomicInteger();
+
     /** The ZAP session that owns the users and results. */
     private volatile long sessionId = -1;
 
@@ -196,6 +199,14 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
         LOGGER.info("Crimson Authorizer extension hooked successfully");
     }
 
+    /** ZAP calls this after hook(). The panel was built with default values, so load it again. */
+    @Override
+    public void optionsLoaded() {
+        if (mainPanel != null) {
+            mainPanel.loadFromOptions();
+        }
+    }
+
     /**
      * Credentials and results belong to one engagement. A real session change removes them. A
      * save of the current session keeps the same id and keeps them.
@@ -210,6 +221,7 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
         clearResults();
         droppedRequests.set(0);
         hostSkips.set(0);
+        destructiveSkips.set(0);
         refreshUsersTab();
         refreshTableColumns();
     }
@@ -266,6 +278,17 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
 
     public int getHostSkips() {
         return hostSkips.get();
+    }
+
+    public int getDestructiveSkips() {
+        return destructiveSkips.get();
+    }
+
+    private void countDestructiveSkip() {
+        destructiveSkips.incrementAndGet();
+        if (hasView() && mainPanel != null) {
+            javax.swing.SwingUtilities.invokeLater(() -> mainPanel.refreshStatus());
+        }
     }
 
     private void countHostSkips(AuthorizationResult result) {
@@ -438,9 +461,11 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
 
         try {
             if (!submitReplay(msg)) {
+                forgetSignature(msg);
                 countDropped(safeUrl(msg));
             }
         } catch (RejectedExecutionException e) {
+            forgetSignature(msg);
             countDropped(safeUrl(msg));
         }
     }
@@ -507,18 +532,6 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
             return false;
         }
 
-        try {
-            String method = msg.getRequestHeader().getMethod();
-            String url = msg.getRequestHeader().getURI().toString();
-            EndpointRisk.Risk risk = EndpointRisk.classify(method, url);
-            if (!options.isAllowDestructiveOperations() && risk == EndpointRisk.Risk.DESTRUCTIVE) {
-                LOGGER.debug("Skipping destructive-risk endpoint (allowDestructiveOperations=false): {}",
-                        safeUrl(msg));
-                return false;
-            }
-        } catch (Exception ignored) {
-        }
-
         if (excludeLogoutPathsOverride && isLogoutLike(msg)) {
             LOGGER.debug("Skipping logout/session-destroying endpoint: {}", safeUrl(msg));
             return false;
@@ -542,7 +555,21 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
                 return false;
             }
         }
+
+        // This check is last, so the count holds only requests that pass all other filters.
+        if (!options.isAllowDestructiveOperations() && isDestructive(msg)) {
+            LOGGER.debug("Skipping destructive-risk endpoint (allowDestructiveOperations=false): {}",
+                    safeUrl(msg));
+            countDestructiveSkip();
+            return false;
+        }
         return true;
+    }
+
+    private static boolean isDestructive(HttpMessage msg) {
+        String method = msg.getRequestHeader().getMethod();
+        String url = msg.getRequestHeader().getURI().toString();
+        return EndpointRisk.classify(method, url) == EndpointRisk.Risk.DESTRUCTIVE;
     }
 
     private boolean allowTestedHost(HttpMessage msg) {
@@ -596,9 +623,20 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
                 || "OPTIONS".equalsIgnoreCase(method);
     }
 
-    private boolean isDuplicate(HttpMessage msg) {
-        String signature = RequestSignature.generateSignature(
+    private String signatureOf(HttpMessage msg) {
+        return RequestSignature.generateSignature(
                 msg, options.isDeduplicationIncludeBody() || !isSafeMethod(msg), null);
+    }
+
+    // A dropped request was not tested. Remove its signature, so the next one is tested.
+    private void forgetSignature(HttpMessage msg) {
+        if (options.isDeduplicateRequests()) {
+            seenSignatures.remove(signatureOf(msg));
+        }
+    }
+
+    private boolean isDuplicate(HttpMessage msg) {
+        String signature = signatureOf(msg);
         long now = System.currentTimeMillis();
         long window = options.getDeduplicationWindowMs();
         final boolean[] duplicate = {false};
@@ -786,6 +824,7 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
         }
         droppedRequests.set(0);
         hostSkips.set(0);
+        destructiveSkips.set(0);
         seenSignatures.clear();
         SessionValidator.clearCache();
         AlertRaiser.clearRaisedAlerts();
@@ -1022,6 +1061,11 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
             boolean excludeLogoutPathsOverride,
             Runnable completionCallback) {
         if (messages == null || messages.isEmpty()) {
+            return 0;
+        }
+        // The filters reject every request then. A run would show progress and no results.
+        if (isScopeMissing()) {
+            LOGGER.warn("No scope and no allowed host, full test not started");
             return 0;
         }
         synchronized (fullTestLock) {

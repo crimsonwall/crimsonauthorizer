@@ -36,10 +36,15 @@ public final class TokenStripper {
     /** Default patterns for common dynamic tokens. */
     private static final List<Pattern> DEFAULT_PATTERNS = createDefaultPatterns();
 
-    /** A request or trace identifier with its value. */
+    /**
+     * A request or trace identifier with a generated value: a UUID, or 16 or more characters
+     * with letters and digits. A number or a short value can be the key of a record, so it stays.
+     */
     private static final Pattern REQUEST_ID_PATTERN =
             Pattern.compile(
-                    "\"(?:request|trace|correlation|span)[_-]?id\"\\s*:\\s*(?:\"[^\"]*\"|\\d+)",
+                    "\"(?:request|trace|correlation|span)[_-]?id\"\\s*:\\s*\""
+                            + "(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+                            + "|(?=[^\"]*[0-9])(?=[^\"]*[a-z])[a-z0-9_.:;=-]{16,})\"",
                     Pattern.CASE_INSENSITIVE);
 
     /** Creates the default list of token stripping patterns. */
