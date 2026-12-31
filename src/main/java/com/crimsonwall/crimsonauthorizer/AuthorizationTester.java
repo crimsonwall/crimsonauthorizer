@@ -38,6 +38,9 @@ public class AuthorizationTester {
     /** Marker set on replayed messages to prevent infinite interception loops. */
     public static final String REPLAY_MARKER = "CrimsonAutorize";
 
+    /** Reason code for a user who is not allowed to use the host of the request. */
+    static final String HOST_NOT_ALLOWED = "HOST_NOT_ALLOWED";
+
     /** Set while this add-on sends a request. ZAP notifies listeners on the same thread. */
     private static final ThreadLocal<Boolean> SENDING = ThreadLocal.withInitial(() -> false);
 
@@ -49,8 +52,20 @@ public class AuthorizationTester {
     }
 
     public AuthorizationTester(Predicate<HttpMessage> trustedTarget) {
-        this.trustedTarget = trustedTarget;
+        this(trustedTarget, AuthorizationTester::send);
     }
+
+    AuthorizationTester(Predicate<HttpMessage> trustedTarget, Transport transport) {
+        this.trustedTarget = trustedTarget;
+        this.transport = transport;
+    }
+
+    /** Sends a request. Tests replace it to run without a network. */
+    interface Transport {
+        void send(HttpSender sender, HttpMessage msg) throws java.io.IOException;
+    }
+
+    private final Transport transport;
 
     /** True while the current thread sends a request of this add-on. */
     static boolean isOwnSend() {
@@ -88,7 +103,7 @@ public class AuthorizationTester {
             if (policy != null) {
                 policy.waitTurn();
             }
-            send(newSender(), fresh);
+            transport.send(newSender(), fresh);
             if (policy != null) {
                 policy.recordResponse(fresh);
             }
@@ -129,12 +144,13 @@ public class AuthorizationTester {
 
         AuthorizationResult result = new AuthorizationResult(0, method, url, snapshot, origLength);
         HttpSender sender = newSender();
+        SecondBaseline second = new SecondBaseline(sender, snapshot, policy);
 
         if (testUnauthenticated) {
             testUnauthenticated(
                     sender, snapshot, result, unauthDetectorRules, useAndLogic,
                     authHeadersToStrip, authHeaderRegexToStrip, maxMessageSize,
-                    bodySimilarityThreshold, bodyStripRegexes, policy);
+                    bodySimilarityThreshold, bodyStripRegexes, policy, second);
         }
 
         for (AuthCredentials user : users) {
@@ -153,7 +169,7 @@ public class AuthorizationTester {
             testUser(sender, snapshot, user, result, useAndLogic,
                     authHeadersToStrip, authHeaderRegexToStrip, maxMessageSize,
                     bodySimilarityThreshold, bodyStripRegexes, replaceDynamicTokens,
-                    useZapUsers, policy);
+                    useZapUsers, policy, second);
         }
 
         return result;
@@ -170,7 +186,8 @@ public class AuthorizationTester {
             int maxMessageSize,
             int bodySimilarityThreshold,
             java.util.List<java.util.regex.Pattern> bodyStripRegexes,
-            RunPolicy policy) {
+            RunPolicy policy,
+            SecondBaseline second) {
 
         try {
             HttpMessage unauthMsg =
@@ -190,7 +207,7 @@ public class AuthorizationTester {
                 policy.waitTurn();
             }
             unauthMsg.setUserObject(REPLAY_MARKER);
-            send(sender, unauthMsg);
+            transport.send(sender, unauthMsg);
             if (policy != null) {
                 policy.recordResponse(unauthMsg);
             }
@@ -198,6 +215,8 @@ public class AuthorizationTester {
             DetectionOutcome outcome =
                     EnforcementDetector.evaluate(original, unauthMsg, detectorRules, useAndLogic,
                             bodySimilarityThreshold, bodyStripRegexes);
+            outcome = ignoreVolatileFields(outcome, original, unauthMsg,
+                    bodySimilarityThreshold, bodyStripRegexes, second);
             EnforcementStatus status = outcome.getStatus();
 
             result.setUnauthenticatedMessage(unauthMsg);
@@ -227,7 +246,8 @@ public class AuthorizationTester {
             java.util.List<java.util.regex.Pattern> bodyStripRegexes,
             boolean replaceDynamicTokens,
             boolean useZapUsers,
-            RunPolicy policy) {
+            RunPolicy policy,
+            SecondBaseline second) {
 
         try {
             if (policy != null && !policy.canSend()) {
@@ -236,12 +256,9 @@ public class AuthorizationTester {
                 return;
             }
             String host = original.getRequestHeader().getURI().getHost();
-            if (!user.bindToHost(host, trustedTarget.test(original))) {
-                AuthorizationResult.UserTestResult skipped =
-                        new AuthorizationResult.UserTestResult(
-                                user.getUserName(), null, EnforcementStatus.SKIPPED);
-                skipped.setReasonCodes("HOST_NOT_ALLOWED");
-                result.addUserResult(skipped);
+            boolean trusted = trustedTarget.test(original);
+            if (!user.canUseHost(host, trusted)) {
+                skipHost(user, result);
                 return;
             }
             // Check session validity before testing
@@ -279,6 +296,12 @@ public class AuthorizationTester {
                 return;
             }
 
+            // Bind only now. The request is known to carry a credential header of this user.
+            if (!user.bindToHost(host, trusted)) {
+                skipHost(user, result);
+                return;
+            }
+
             if (policy != null) {
                 policy.waitTurn();
             }
@@ -294,7 +317,7 @@ public class AuthorizationTester {
                 // ZAP session management needs cookies for a ZAP user.
                 userSender = new HttpSender(HttpSender.MANUAL_REQUEST_INITIATOR);
             }
-            send(userSender, userMsg);
+            transport.send(userSender, userMsg);
             if (policy != null) {
                 policy.recordResponse(userMsg);
             }
@@ -303,12 +326,14 @@ public class AuthorizationTester {
             DetectionOutcome outcome =
                     EnforcementDetector.evaluate(original, userMsg, rules, useAndLogic,
                             bodySimilarityThreshold, bodyStripRegexes);
+            outcome = ignoreVolatileFields(outcome, original, userMsg,
+                    bodySimilarityThreshold, bodyStripRegexes, second);
+            outcome = resolveBlockPage(outcome, original, result);
             EnforcementStatus status = outcome.getStatus();
             String reasons = outcome.getReasonCodes();
             DetectionOutcome.Confidence confidence = outcome.getConfidence();
             // The server can reject the old CSRF token. That is not an authorization check.
             if (status == EnforcementStatus.ENFORCED
-                    && tokenReplacements.isEmpty()
                     && isUnreplacedTokenCase(original, userMsg)) {
                 status = EnforcementStatus.UNDETERMINED;
                 confidence = DetectionOutcome.Confidence.LOW;
@@ -345,13 +370,136 @@ public class AuthorizationTester {
         }
     }
 
-    // True for a failed state-changing replay that still carried the token of the original user.
+    private static void skipHost(AuthCredentials user, AuthorizationResult result) {
+        AuthorizationResult.UserTestResult skipped =
+                new AuthorizationResult.UserTestResult(
+                        user.getUserName(), null, EnforcementStatus.SKIPPED);
+        skipped.setReasonCodes(HOST_NOT_ALLOWED);
+        result.addUserResult(skipped);
+    }
+
+    // The user got the same block page as the baseline. The page is protected content when the
+    // unauthenticated replay gets something else.
+    private static DetectionOutcome resolveBlockPage(
+            DetectionOutcome outcome, HttpMessage original, AuthorizationResult result) {
+        HttpMessage unauth = result.getUnauthenticatedMessage();
+        if (!EnforcementDetector.SAME_BLOCK_PAGE.equals(outcome.getReasonCodes())
+                || unauth == null) {
+            return outcome;
+        }
+        int code = unauth.getResponseHeader().getStatusCode();
+        // A failed or throttled replay shows nothing about access.
+        if (code <= 0 || code == 429 || code >= 500) {
+            return outcome;
+        }
+        if (code == original.getResponseHeader().getStatusCode()
+                && unauth.getResponseBody().toString()
+                        .equals(original.getResponseBody().toString())) {
+            return outcome;
+        }
+        return new DetectionOutcome(
+                EnforcementStatus.BYPASSED,
+                DetectionOutcome.Confidence.MEDIUM,
+                "SAME_CONTENT_UNAUTHENTICATED_DIFFERS");
+    }
+
+    // Compares again without the fields that change between two baseline responses.
+    private static DetectionOutcome ignoreVolatileFields(
+            DetectionOutcome outcome,
+            HttpMessage original,
+            HttpMessage replay,
+            int bodySimilarityThreshold,
+            List<java.util.regex.Pattern> bodyStripRegexes,
+            SecondBaseline second) {
+        if (!"BODY_DIFF".equals(outcome.getReasonCodes())) {
+            return outcome;
+        }
+        HttpMessage again = second.get();
+        if (again == null) {
+            return outcome;
+        }
+        HttpMessage[] masked = VolatileFields.mask(original, again, replay);
+        if (masked == null) {
+            return outcome;
+        }
+        // The detector rules ran already on the full response. Do not run them on masked text.
+        DetectionOutcome retry =
+                EnforcementDetector.evaluate(masked[0], masked[1], null, false,
+                        bodySimilarityThreshold, bodyStripRegexes);
+        if (retry.getStatus() != EnforcementStatus.BYPASSED) {
+            return outcome;
+        }
+        return new DetectionOutcome(
+                EnforcementStatus.BYPASSED,
+                DetectionOutcome.Confidence.MEDIUM,
+                retry.getReasonCodes() + ",VOLATILE_FIELDS_IGNORED");
+    }
+
+    /**
+     * Sends the baseline request one more time, only when necessary and only one time. It sends
+     * GET and HEAD only, because a second state-changing request can damage the target.
+     */
+    private final class SecondBaseline {
+        private final HttpSender sender;
+        private final HttpMessage original;
+        private final RunPolicy policy;
+        private boolean done;
+        private HttpMessage response;
+
+        SecondBaseline(HttpSender sender, HttpMessage original, RunPolicy policy) {
+            this.sender = sender;
+            this.original = original;
+            this.policy = policy;
+        }
+
+        HttpMessage get() {
+            if (done) {
+                return response;
+            }
+            done = true;
+            String method = original.getRequestHeader().getMethod();
+            if (!("GET".equalsIgnoreCase(method) || "HEAD".equalsIgnoreCase(method))
+                    || (policy != null && !policy.canSend())) {
+                return null;
+            }
+            try {
+                HttpMessage again = RequestModifier.cloneMessage(original);
+                for (String name :
+                        new String[] {"If-None-Match", "If-Modified-Since", "If-Range", "If-Match"}) {
+                    again.getRequestHeader().setHeader(name, null);
+                }
+                if (policy != null) {
+                    policy.waitTurn();
+                }
+                again.setUserObject(REPLAY_MARKER);
+                transport.send(sender, again);
+                if (policy != null) {
+                    policy.recordResponse(again);
+                }
+                if (again.getResponseHeader().getStatusCode()
+                        == original.getResponseHeader().getStatusCode()) {
+                    response = again;
+                }
+            } catch (Exception e) {
+                LOGGER.warn("Could not get a second baseline: {}", e.getMessage());
+            }
+            return response;
+        }
+    }
+
+    // True for a failed state-changing replay that still carried a token of the original user.
     static boolean isUnreplacedTokenCase(HttpMessage original, HttpMessage replay) {
         String method = original.getRequestHeader().getMethod().toUpperCase(java.util.Locale.ROOT);
         if ("GET".equals(method) || "HEAD".equals(method) || "OPTIONS".equals(method)) {
             return false;
         }
         int code = replay.getResponseHeader().getStatusCode();
-        return (code < 200 || code >= 300) && DynamicTokenHelper.hasTokens(original);
+        if (code >= 200 && code < 300) {
+            return false;
+        }
+        // Compare each token. One replaced token does not show that all tokens were replaced.
+        Map<String, String> sent = DynamicTokenHelper.extractFromRequest(replay);
+        return DynamicTokenHelper.extractFromRequest(original).entrySet().stream()
+                .anyMatch(token -> token.getValue().equals(sent.get(token.getKey())));
     }
 }

@@ -133,6 +133,40 @@ public class AuthCredentials {
         }
     }
 
+    /** Replaces the host list with the hosts in a text. Commas or spaces separate the hosts. */
+    public synchronized void setAllowedHosts(String text) {
+        allowedHosts.clear();
+        if (text != null) {
+            for (String part : text.split("[,\\s]+")) {
+                addAllowedHost(hostOf(part));
+            }
+        }
+    }
+
+    // Accepts a host name or a URL. Removes the scheme, the path and the port.
+    private static String hostOf(String entry) {
+        String host = entry.trim();
+        int scheme = host.indexOf("://");
+        if (scheme >= 0) {
+            host = host.substring(scheme + 3);
+        }
+        int slash = host.indexOf('/');
+        if (slash >= 0) {
+            host = host.substring(0, slash);
+        }
+        return host.replaceFirst(":\\d+$", "");
+    }
+
+    /** True when a request to this host can get these credentials now or bind this user. */
+    public synchronized boolean canUseHost(String host, boolean trusted) {
+        if (host == null || host.isEmpty()) {
+            return false;
+        }
+        return allowedHosts.isEmpty()
+                ? trusted
+                : allowedHosts.contains(host.toLowerCase(Locale.ROOT));
+    }
+
     /**
      * Says if these credentials can go to a host. An unbound user binds to the first host, but
      * only when the caller trusts the target.
@@ -272,11 +306,9 @@ public class AuthCredentials {
         this.validationUrl = other.validationUrl;
         this.validationMatchRegex = other.validationMatchRegex;
         this.validationEnabled = other.validationEnabled;
-        // Keep the binding when the edit did not change the credentials.
-        if (!headers.toString().equals(other.headers.toString()) || !other.allowedHosts.isEmpty()) {
-            allowedHosts.clear();
-            allowedHosts.addAll(other.allowedHosts);
-        }
+        // The tester owns the host list. A header edit does not remove a binding.
+        allowedHosts.clear();
+        allowedHosts.addAll(other.allowedHosts);
         setHeaders(other.headers);
         setDetectorRules(other.detectorRules);
         setMatchReplaceRules(other.matchReplaceRules);

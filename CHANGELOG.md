@@ -2,6 +2,23 @@
 
 All notable changes to this add-on will be documented in this file.
 
+## Unreleased
+
+### Fixed
+- A test user is bound to a host only when the request carries one of the user's headers.
+- You can see and edit the host list of each user. The API `addUser` accepts `hosts`.
+- A header edit keeps the host list.
+- A row where every test user was skipped is not shown as enforced.
+- The status bar shows users without a host, host skips, dropped requests and a missing scope.
+- "Only test URLs in ZAP scope" tests nothing when no scope exists. Allowed hosts still pass.
+- GET requests such as `/api/deleteUser/5` or `?action=deleteUser` are destructive again.
+- Request identifiers and fields that change between two baseline responses do not hide a bypass.
+  A GET or HEAD baseline is sent one more time when bodies differ.
+- A CSRF token that was not replaced gives no enforced verdict, also when other tokens were replaced.
+- Equal login or challenge pages are undetermined, unless the unauthenticated replay differs.
+- "Add user from request" also copies headers with "key" or "secret" in the name.
+- The test queue has a size limit in bytes.
+
 ## [1.1.1] - 2026-12-30
 
 ### Fixed

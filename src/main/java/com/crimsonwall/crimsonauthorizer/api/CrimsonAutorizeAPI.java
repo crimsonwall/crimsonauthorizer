@@ -99,7 +99,7 @@ public final class CrimsonAutorizeAPI extends ApiImplementor {
         addApiAction(new ApiAction(
                 ACTION_ADD_USER,
                 new String[] {"name"},
-                new String[] {"headers", "enabled", "validationEnabled", "validationUrl", "validationRegex"}));
+                new String[] {"headers", "enabled", "validationEnabled", "validationUrl", "validationRegex", "hosts"}));
         addApiAction(new ApiAction(ACTION_REMOVE_USER, new String[] {"name"}));
         addApiAction(new ApiAction(ACTION_RETEST, new String[] {"id"}));
 
@@ -184,6 +184,10 @@ public final class CrimsonAutorizeAPI extends ApiImplementor {
                             throw new ApiException(
                                     ApiException.Type.ILLEGAL_PARAMETER, "headers: " + parseError);
                         }
+                    }
+                    // The hosts that can get the credentials of this user.
+                    if (params.has("hosts")) {
+                        creds.setAllowedHosts(params.optString("hosts", ""));
                     }
                     if (params.has("enabled")) {
                         creds.setEnabled(getBooleanParam(params, "enabled"));
@@ -461,6 +465,12 @@ public final class CrimsonAutorizeAPI extends ApiImplementor {
                     stats.put("disabled", String.valueOf(disabled));
                     stats.put("invalidSession", String.valueOf(invalidSession));
                     stats.put("active", String.valueOf(extension.isActive()));
+                    // Counts and names that show what was not tested.
+                    stats.put("hostSkips", String.valueOf(extension.getHostSkips()));
+                    stats.put("droppedRequests", String.valueOf(extension.getDroppedRequests()));
+                    stats.put("usersWithoutHost",
+                            String.join(",", extension.getUsersWithoutHost()));
+                    stats.put("scopeMissing", String.valueOf(extension.isScopeMissing()));
                     stats.put("fullTestRunning", String.valueOf(extension.isFullTestRunning()));
                     stats.put("fullTestProgress", String.valueOf(extension.getFullTestProgress()));
                     return new ApiResponseSet<>("status", stats);
@@ -474,6 +484,7 @@ public final class CrimsonAutorizeAPI extends ApiImplementor {
                         map.put("name", user.getUserName());
                         map.put("enabled", String.valueOf(user.isEnabled()));
                         map.put("headerCount", String.valueOf(user.getHeaders().size()));
+                        map.put("hosts", String.join(",", user.getAllowedHosts()));
                         map.put(
                                 "validationEnabled",
                                 String.valueOf(user.isValidationEnabled()));

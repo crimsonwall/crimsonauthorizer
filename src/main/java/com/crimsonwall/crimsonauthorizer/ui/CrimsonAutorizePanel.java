@@ -93,6 +93,7 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
     private JButton exportButton;
     private JButton fullTestButton;
     private JLabel statusLabel;
+    private JLabel warningLabel;
 
     // Filter components
     private JTextField filterSearchField;
@@ -621,6 +622,9 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
         statusLabel = new JLabel();
         statusLabel.setBorder(BorderFactory.createEmptyBorder(2, 5, 2, 5));
         panel.add(statusLabel, BorderLayout.WEST);
+        warningLabel = new JLabel();
+        warningLabel.setBorder(BorderFactory.createEmptyBorder(2, 8, 2, 8));
+        panel.add(warningLabel, BorderLayout.SOUTH);
         stateLabel = new JLabel();
         stateLabel.setBorder(BorderFactory.createEmptyBorder(2, 8, 2, 8));
         stateLabel.setFont(stateLabel.getFont().deriveFont(Font.BOLD));
@@ -639,6 +643,7 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
                         ? null
                         : tableModel.getResultAt(resultsTable.convertRowIndexToModel(selectedRow));
         tableModel.addResult(result);
+        repaintUsers();
         if (!autoScrollEnabled && selected != null && resultsTable.getSelectedRow() < 0) {
             for (int row = 0; row < tableModel.getRowCount(); row++) {
                 if (tableModel.getResultAt(row).getId() == selected.getId()) {
@@ -675,6 +680,7 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
     /** Updates an existing result in the table. Called from the EDT after re-testing. */
     public void updateResult(AuthorizationResult result) {
         tableModel.updateResult(result);
+        repaintUsers();
         updateStatus();
         updateFilterSummary();
         updateEmptyState();
@@ -1104,6 +1110,47 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
         }
     }
 
+    // A test can bind a user to a host. Draw the host column again.
+    private void repaintUsers() {
+        if (configurationPanel != null) {
+            configurationPanel.getUserPanel().repaint();
+        }
+    }
+
+    /** Updates the status bar. Called from the EDT. */
+    public void refreshStatus() {
+        updateStatus();
+    }
+
+    // Tells the tester why requests or users were not tested.
+    private void updateWarnings() {
+        if (warningLabel == null || extension.getOptions() == null) {
+            return;
+        }
+        List<String> warnings = new ArrayList<>();
+        if (extension.isScopeMissing()) {
+            warnings.add(Constant.messages.getString("crimsonautorize.warning.noScope"));
+        }
+        List<String> unbound = extension.getUsersWithoutHost();
+        if (!unbound.isEmpty()) {
+            warnings.add(Constant.messages.getString(
+                    "crimsonautorize.warning.noHost", String.join(", ", unbound)));
+        }
+        if (extension.getHostSkips() > 0) {
+            warnings.add(Constant.messages.getString(
+                    "crimsonautorize.warning.hostSkips",
+                    String.valueOf(extension.getHostSkips())));
+        }
+        if (extension.getDroppedRequests() > 0) {
+            warnings.add(Constant.messages.getString(
+                    "crimsonautorize.warning.dropped",
+                    String.valueOf(extension.getDroppedRequests())));
+        }
+        warningLabel.setText(String.join("   ", warnings));
+        warningLabel.setToolTipText(warnings.isEmpty() ? null : String.join(" ", warnings));
+        warningLabel.setVisible(!warnings.isEmpty());
+    }
+
     private void updateStatus() {
         if (statusLabel == null || tableModel == null) {
             return;
@@ -1117,6 +1164,7 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
                 String.valueOf(tableModel.getSkippedCount()),
                 String.valueOf(tableModel.getInvalidSessionCount()),
                 String.valueOf(tableModel.getDisabledCount())));
+        updateWarnings();
         if (stateLabel != null) {
             boolean active = extension.isActive();
             stateLabel.setText(active
@@ -1338,6 +1386,15 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
                 }
                 extension.startTesting();
                 mainTabs.setSelectedIndex(0);
+                List<String> unbound = extension.getUsersWithoutHost();
+                if (!unbound.isEmpty()) {
+                    JOptionPane.showMessageDialog(
+                            CrimsonAutorizePanel.this,
+                            Constant.messages.getString(
+                                    "crimsonautorize.warning.noHost", String.join(", ", unbound)),
+                            Constant.messages.getString("crimsonautorize.warning.title"),
+                            JOptionPane.WARNING_MESSAGE);
+                }
             } else {
                 extension.stopTesting();
             }

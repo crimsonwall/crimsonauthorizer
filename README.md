@@ -34,6 +34,8 @@ Tip: you can also right-click a captured authenticated request in History or Sit
 
 You can also manually add headers by clicking the "Add Header" button in the parsed headers table. Passwords/tokens are masked in the users table.
 
+**Hosts**: Each user has a list of hosts that can receive its credentials. Edit it in the user dialog. If the list is empty, the add-on adds the first host that is in scope or in the allowed hosts, and that receives a request with one of the user's headers. Without a scope or an allowed host, set the host yourself. The status bar names users that have no host.
+
 ### Step 3: Log In as Administrator
 
 1. **Log in as an administrator** or high-privilege user (keep all other user sessions alive — do not log out)
@@ -289,7 +291,7 @@ The plugin raises a ZAP alert when the worst status across all tests is **BYPASS
 
 - Maximum 10,000 results stored (oldest auto-removed when limit reached)
 - Maximum message size: 2 MB (configurable, messages larger than this are skipped)
-- Maximum pending messages in queue: 50 (prevents overwhelming the system)
+- Maximum pending messages in queue: 2000, and 200 MB in total. The status bar counts requests that were not tested
 - Thread pool: 4 worker threads (daemon threads, won't block ZAP shutdown)
 
 ## Limitations
@@ -297,12 +299,14 @@ The plugin raises a ZAP alert when the worst status across all tests is **BYPASS
 - Manual inspection of all requests and responses recommended.
 - Only tests HTTP(S) requests proxied through ZAP (or manually sent via Requester if enabled)
 - Injects a header only when the original request has it
-- Binds each test user to a host and sends the credentials to no other host
+- Sends the credentials of a test user only to the hosts in its host list
 - Session tokens must be valid for the test to work; validation errors are treated conservatively
 - 204 No Content responses are skipped by default (configurable); if tested, they produce `Undetermined`
 - State-changing operations (POST/PUT/DELETE/PATCH) may cause side effects during testing — enable "Only test safe methods" for read-only testing; logout/session-destroying paths are skipped by default
 - Automatic CSRF token replacement requires either token headers/cookies in the user's configured credentials or a validation/token source URL per user
-- Scope is enforced when a ZAP scope/context is defined and "Only test URLs in ZAP scope" is enabled (default)
+- With "Only test URLs in ZAP scope" enabled (default), nothing is tested until a context include rule or an allowed host exists
+- A GET request with a word such as delete, remove, destroy or revoke in its path or query is destructive. It is not replayed by default
+- When a replay body differs from a GET or HEAD baseline, the add-on sends the baseline request one more time with the original credentials
 
 ## License
 

@@ -17,7 +17,10 @@
  */
 package com.crimsonwall.crimsonauthorizer;
 
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 /** Coarse endpoint risk classification used to keep automated testing safe by default. */
@@ -33,12 +36,16 @@ public final class EndpointRisk {
     private static final Pattern ENDS_SESSION =
             Pattern.compile("logout|signout|sign-out|log-off");
 
-    // A whole path segment that names a destructive action.
-    private static final Pattern ACTION_SEGMENT =
-            Pattern.compile("/(?:delete|remove|destroy|revoke)(?:[/.;]|$)");
+    // Verbs that name a destructive action.
+    private static final String[] ACTION_VERBS = {"delete", "remove", "destroy", "revoke"};
 
-    private static final Pattern ACTION_PARAMETER =
-            Pattern.compile("=(?:delete|remove|destroy|revoke)(?:&|$)");
+    // These forms describe data. They do not ask for an action.
+    private static final Set<String> PAST_FORMS =
+            Set.of("deleted", "removed", "destroyed", "revoked");
+
+    // Splits a name into words at camelCase, digits and punctuation.
+    private static final Pattern WORD_BREAK =
+            Pattern.compile("(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|[^a-zA-Z]+");
 
     // Words that matter only when the method can change state.
     private static final Pattern RISK_WORD =
@@ -52,21 +59,21 @@ public final class EndpointRisk {
 
     public static Risk classify(String method, String url) {
         String m = method != null ? method.toUpperCase(Locale.ROOT) : "GET";
-        String lower = url != null ? url.toLowerCase(Locale.ROOT) : "";
+        String target = url != null ? url : "";
         // Use only the path and query, so that a host name cannot match a word.
-        int scheme = lower.indexOf("://");
+        int scheme = target.indexOf("://");
         if (scheme >= 0) {
-            int slash = lower.indexOf('/', scheme + 3);
-            lower = slash < 0 ? "/" : lower.substring(slash);
+            int slash = target.indexOf('/', scheme + 3);
+            target = slash < 0 ? "/" : target.substring(slash);
         }
+        String lower = target.toLowerCase(Locale.ROOT);
         int cut = lower.indexOf('?');
         String path = cut < 0 ? lower : lower.substring(0, cut);
         String query = cut < 0 ? "" : lower.substring(cut);
         boolean safe = "GET".equals(m) || "HEAD".equals(m) || "OPTIONS".equals(m);
         // These change state with any method.
         if (ENDS_SESSION.matcher(path).find()
-                || ACTION_SEGMENT.matcher(path).find()
-                || ACTION_PARAMETER.matcher(query).find()
+                || hasActionWord(target)
                 || "DELETE".equals(m)
                 || (!safe && RISK_WORD.matcher(path).find())) {
             return Risk.DESTRUCTIVE;
@@ -83,6 +90,32 @@ public final class EndpointRisk {
             return Risk.MUTATING;
         }
         return Risk.READ;
+    }
+
+    // True when a path segment, parameter name or parameter value holds a destructive verb.
+    // The original case is necessary to find camelCase words.
+    private static boolean hasActionWord(String pathAndQuery) {
+        for (String word : WORD_BREAK.split(decode(pathAndQuery))) {
+            String lower = word.toLowerCase(Locale.ROOT);
+            if (PAST_FORMS.contains(lower)) {
+                continue;
+            }
+            for (String verb : ACTION_VERBS) {
+                if (lower.startsWith(verb)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Decodes percent escapes. Keeps the text when an escape is not valid.
+    private static String decode(String value) {
+        try {
+            return URLDecoder.decode(value, StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException e) {
+            return value;
+        }
     }
 
     public static boolean isReadOnly(String method, String url) {

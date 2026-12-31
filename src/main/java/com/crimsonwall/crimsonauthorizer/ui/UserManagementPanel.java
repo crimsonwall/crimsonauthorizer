@@ -125,6 +125,7 @@ public final class UserManagementPanel extends JPanel {
         usersTable.getColumnModel().getColumn(2).setPreferredWidth(360);
         usersTable.getColumnModel().getColumn(3).setPreferredWidth(110);
         usersTable.getColumnModel().getColumn(4).setPreferredWidth(130);
+        usersTable.getColumnModel().getColumn(5).setPreferredWidth(200);
 
         usersTable.getColumnModel().getColumn(2).setCellRenderer(new HeadersCellRenderer());
 
@@ -282,7 +283,12 @@ public final class UserManagementPanel extends JPanel {
                 || lower.contains("api-key")
                 || lower.contains("apikey")
                 || lower.contains("token")
-                || lower.contains("session");
+                || lower.contains("session")
+                || lower.contains("secret")
+                // Names such as X-Access-Key. These two other uses are not credentials.
+                || (lower.contains("key")
+                        && !lower.startsWith("sec-websocket")
+                        && !lower.contains("idempotency"));
     }
 
     private void showAddUserDialog(String prefillRawHeaders, String sourceHost) {
@@ -292,12 +298,12 @@ public final class UserManagementPanel extends JPanel {
                 null,
                 reservedNames(null),
                 prefillRawHeaders);
+        // Show the host of the source request. The tester can change it.
+        dialog.setHosts(sourceHost);
         dialog.setVisible(true);
 
         AuthCredentials creds = dialog.getCredentials();
         if (creds != null) {
-            // Bind the credentials to the host that they came from.
-            creds.addAllowedHost(sourceHost);
             usersTableModel.addUser(creds);
             if (options != null) {
                 options.addUser(creds);
@@ -480,6 +486,10 @@ public final class UserManagementPanel extends JPanel {
 
         AuthCredentials updatedCreds = dialog.getCredentials();
         if (updatedCreds != null) {
+            // A test can bind the user while the dialog is open. Keep that host.
+            if (!dialog.hostsChanged()) {
+                updatedCreds.setAllowedHosts(String.join(", ", originalCreds.getAllowedHosts()));
+            }
             String newName = updatedCreds.getUserName();
             boolean renamed = !oldName.equals(newName);
             if (renamed && options != null) {
@@ -968,7 +978,7 @@ public final class UserManagementPanel extends JPanel {
 
         @Override
         public int getColumnCount() {
-            return 5;
+            return 6;
         }
 
         @Override
@@ -984,6 +994,8 @@ public final class UserManagementPanel extends JPanel {
                     return Constant.messages.getString("crimsonautorize.users.column.validation");
                 case 4:
                     return Constant.messages.getString("crimsonautorize.users.column.rules");
+                case 5:
+                    return Constant.messages.getString("crimsonautorize.users.column.hosts");
                 default:
                     return "";
             }
@@ -1022,6 +1034,8 @@ public final class UserManagementPanel extends JPanel {
                             "crimsonautorize.users.rules.summary",
                             String.valueOf(creds.getDetectorRules().size()),
                             String.valueOf(creds.getMatchReplaceRules().size()));
+                case 5:
+                    return String.join(", ", creds.getAllowedHosts());
                 default:
                     return null;
             }
@@ -1117,6 +1131,8 @@ public final class UserManagementPanel extends JPanel {
         private static final long serialVersionUID = 1L;
         private transient AuthCredentials resultCredentials = null;
         private final JTextField userNameField;
+        private final JTextField hostsField;
+        private String initialHosts = "";
         private JTextArea rawHeadersArea;
         private DefaultTableModel headerTableModel;
         private JTable headerTable;
@@ -1163,6 +1179,18 @@ public final class UserManagementPanel extends JPanel {
                     Constant.messages.getString("crimsonautorize.users.column.enabled"),
                     existing == null || existing.isEnabled());
             namePanel.add(enabledCheckBox, ngbc);
+            // The hosts that can get these credentials.
+            ngbc.gridx = 0;
+            ngbc.gridy = 1;
+            ngbc.gridwidth = 2;
+            namePanel.add(new JLabel(
+                    Constant.messages.getString("crimsonautorize.users.hosts.label")), ngbc);
+            ngbc.gridy = 2;
+            hostsField = new JTextField(25);
+            hostsField.setToolTipText(
+                    Constant.messages.getString("crimsonautorize.users.hosts.tooltip"));
+            namePanel.add(hostsField, ngbc);
+            setHosts(existing != null ? String.join(", ", existing.getAllowedHosts()) : null);
             content.add(namePanel, BorderLayout.NORTH);
 
             JTabbedPane tabs = new JTabbedPane();
@@ -1196,6 +1224,15 @@ public final class UserManagementPanel extends JPanel {
             pack();
             setSize(Math.max(700, getWidth()), Math.max(540, getHeight()));
             setLocationRelativeTo(parent);
+        }
+
+        void setHosts(String hosts) {
+            initialHosts = hosts != null ? hosts : "";
+            hostsField.setText(initialHosts);
+        }
+
+        boolean hostsChanged() {
+            return !initialHosts.equals(hostsField.getText());
         }
 
         private JPanel createHeadersTab() {
@@ -1518,6 +1555,7 @@ public final class UserManagementPanel extends JPanel {
             creds.setValidationUrl(validationUrlField.getText());
             creds.setValidationMatchRegex(validationRegexField.getText());
             creds.setHeaders(headers);
+            creds.setAllowedHosts(hostsField.getText());
             creds.setDetectorRules(detectorRulesPanel.getRules());
             creds.setMatchReplaceRules(matchReplacePanel.getRules());
             return creds;

@@ -105,6 +105,15 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
     /** Requests that were not tested because the queue was full. */
     private final AtomicInteger droppedRequests = new AtomicInteger();
 
+    /** Maximum size of all messages that wait in the queue. */
+    static final long MAX_QUEUED_BYTES = 200L * 1024 * 1024;
+
+    /** Size of the messages that wait in the queue or are in a test now. */
+    private final AtomicLong queuedBytes = new AtomicLong();
+
+    /** User tests that did not run because the host was not allowed for the user. */
+    private final AtomicInteger hostSkips = new AtomicInteger();
+
     /** The ZAP session that owns the users and results. */
     private volatile long sessionId = -1;
 
@@ -151,7 +160,10 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
 
                     @Override
                     public void sessionScopeChanged(Session session) {
-                        // Not used.
+                        // The status bar shows a warning when no scope exists.
+                        if (hasView() && mainPanel != null) {
+                            javax.swing.SwingUtilities.invokeLater(() -> mainPanel.refreshStatus());
+                        }
                     }
 
                     @Override
@@ -197,14 +209,97 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
         options.clearUsers();
         clearResults();
         droppedRequests.set(0);
+        hostSkips.set(0);
         refreshUsersTab();
         refreshTableColumns();
     }
 
     /** True when an unbound user can bind to the host of this request. */
     private boolean isTrustedTarget(HttpMessage msg) {
-        return (!options.getAllowedHostsList().isEmpty() && allowTestedHost(msg))
-                || (ScopeUtils.hasScope() && ScopeUtils.isInScope(msg));
+        return isAllowListed(msg) || (ScopeUtils.hasScope() && ScopeUtils.isInScope(msg));
+    }
+
+    // True when the tester named the host in the allowed hosts option.
+    private boolean isAllowListed(HttpMessage msg) {
+        return !options.getAllowedHostsList().isEmpty() && allowTestedHost(msg);
+    }
+
+    /**
+     * Applies the "only in scope" option. The filter stays closed when no scope exists. A host in
+     * the allowed hosts option passes then, because the tester named it.
+     */
+    static boolean passesScope(
+            boolean onlyInScope, boolean hasScope, boolean inScope, boolean allowListed) {
+        if (!onlyInScope) {
+            return true;
+        }
+        return hasScope ? inScope : allowListed;
+    }
+
+    /** True when "only in scope" blocks all requests, because no scope and no host list exist. */
+    public boolean isScopeMissing() {
+        return options.isOnlyInScope()
+                && options.getAllowedHostsList().isEmpty()
+                && !ScopeUtils.hasScope();
+    }
+
+    /** Names of the enabled users who have no host and cannot get one automatically. */
+    public List<String> getUsersWithoutHost() {
+        boolean hasTrustSource =
+                !options.getAllowedHostsList().isEmpty() || ScopeUtils.hasScope();
+        return usersWithoutHost(options.getUsers(), hasTrustSource);
+    }
+
+    static List<String> usersWithoutHost(List<AuthCredentials> users, boolean hasTrustSource) {
+        List<String> names = new ArrayList<>();
+        for (AuthCredentials user : users) {
+            if (!hasTrustSource && user.isEnabled() && user.getAllowedHosts().isEmpty()) {
+                names.add(user.getUserName());
+            }
+        }
+        return names;
+    }
+
+    public int getDroppedRequests() {
+        return droppedRequests.get();
+    }
+
+    public int getHostSkips() {
+        return hostSkips.get();
+    }
+
+    private void countHostSkips(AuthorizationResult result) {
+        for (AuthorizationResult.UserTestResult user : result.getUserResults().values()) {
+            if (AuthorizationTester.HOST_NOT_ALLOWED.equals(user.getReasonCodes())) {
+                hostSkips.incrementAndGet();
+            }
+        }
+    }
+
+    private void countDropped(String url) {
+        LOGGER.warn("Queue full, request not tested ({} dropped): {}",
+                droppedRequests.incrementAndGet(), url);
+        if (hasView() && mainPanel != null) {
+            javax.swing.SwingUtilities.invokeLater(() -> mainPanel.refreshStatus());
+        }
+    }
+
+    private static long sizeOf(HttpMessage msg) {
+        return (long) msg.getRequestHeader().toString().length()
+                + msg.getRequestBody().length()
+                + msg.getResponseHeader().toString().length()
+                + msg.getResponseBody().length();
+    }
+
+    /** Adds to the queue size. Returns false when the queue would hold too many bytes. */
+    static boolean reserveBytes(AtomicLong total, long size, long limit) {
+        // Always accept one message, so that a large message can run when the queue is empty.
+        long before = total.getAndAdd(size);
+        if (before > 0 && before + size > limit) {
+            total.addAndGet(-size);
+            return false;
+        }
+        return true;
     }
 
     @Override
@@ -333,8 +428,7 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
 
         // Check if thread pool queue is full to prevent overwhelming the system
         if (isQueueFull()) {
-            LOGGER.warn("Queue full ({}), request not tested ({} dropped): {}",
-                    MAX_PENDING_MESSAGES, droppedRequests.incrementAndGet(), safeUrl(msg));
+            countDropped(safeUrl(msg));
             return;
         }
 
@@ -343,21 +437,38 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
         }
 
         try {
-            submitReplay(msg);
+            if (!submitReplay(msg)) {
+                countDropped(safeUrl(msg));
+            }
         } catch (RejectedExecutionException e) {
-            LOGGER.warn("Testing queue full, skipping request: {}", safeUrl(msg));
+            countDropped(safeUrl(msg));
         }
     }
 
-    private void submitReplay(HttpMessage msg) {
+    // Returns false when the waiting messages use too much memory.
+    private boolean submitReplay(HttpMessage msg) {
         long generation = resultsGeneration.get();
         long epoch = stopEpoch.get();
-        threadPool.submit(
-                () -> {
-                    if (epoch == stopEpoch.get()) {
-                        processMessage(msg, generation);
-                    }
-                });
+        long size = sizeOf(msg);
+        if (!reserveBytes(queuedBytes, size, MAX_QUEUED_BYTES)) {
+            return false;
+        }
+        try {
+            threadPool.submit(
+                    () -> {
+                        try {
+                            if (epoch == stopEpoch.get()) {
+                                processMessage(msg, generation);
+                            }
+                        } finally {
+                            queuedBytes.addAndGet(-size);
+                        }
+                    });
+        } catch (RejectedExecutionException e) {
+            queuedBytes.addAndGet(-size);
+            throw e;
+        }
+        return true;
     }
 
     /** Applies response, method, extension, scope and interception filter checks. */
@@ -414,7 +525,12 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
         }
 
         // Enforce ZAP scope when scope is defined and the option is enabled.
-        if (options.isOnlyInScope() && ScopeUtils.hasScope() && !ScopeUtils.isInScope(msg)) {
+        boolean hasScope = ScopeUtils.hasScope();
+        if (!passesScope(
+                options.isOnlyInScope(),
+                hasScope,
+                hasScope && ScopeUtils.isInScope(msg),
+                isAllowListed(msg))) {
             LOGGER.debug("Skipping out-of-scope request: {}", safeUrl(msg));
             return false;
         }
@@ -578,6 +694,7 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
                     added = true;
                 }
                 if (added) {
+                    countHostSkips(result);
                     notifyResultAdded(result);
                     if (result.getWorstStatus() == EnforcementStatus.BYPASSED && options.isEnableAlerts()) {
                         AlertRaiser.raiseAuthorizationBypass(msg, result, "Replay");
@@ -642,6 +759,10 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
         seenSignatures.clear();
         notifyTestingStateChanged();
         LOGGER.info("Crimson Authorizer testing started");
+        List<String> unbound = getUsersWithoutHost();
+        if (!unbound.isEmpty()) {
+            LOGGER.warn("These users have no host and will not be tested: {}", unbound);
+        }
     }
 
     public void stopTesting() {
@@ -663,6 +784,8 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
             results.clear();
             resultIdCounter.set(0);
         }
+        droppedRequests.set(0);
+        hostSkips.set(0);
         seenSignatures.clear();
         SessionValidator.clearCache();
         AlertRaiser.clearRaisedAlerts();
@@ -677,12 +800,19 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
      * @return true if the message was submitted for testing, false if rejected.
      */
     public boolean submitForTesting(HttpMessage msg) {
-        if (msg == null || isQueueFull() || threadPool == null) {
+        if (msg == null || threadPool == null) {
+            return false;
+        }
+        if (isQueueFull()) {
+            countDropped(safeUrl(msg));
             return false;
         }
         try {
-            submitReplay(msg);
-            return true;
+            boolean accepted = submitReplay(msg);
+            if (!accepted) {
+                countDropped(safeUrl(msg));
+            }
+            return accepted;
         } catch (RejectedExecutionException e) {
             LOGGER.warn("Testing queue full, cannot submit manual test");
             return false;
@@ -810,6 +940,9 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
                             }
                         }
 
+                        if (replaced) {
+                            countHostSkips(newResult);
+                        }
                         if (replaced && hasView() && mainPanel != null) {
                             javax.swing.SwingUtilities.invokeLater(() -> mainPanel.updateResult(newResult));
                         }

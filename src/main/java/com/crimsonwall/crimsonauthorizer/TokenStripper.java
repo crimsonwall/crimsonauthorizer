@@ -36,6 +36,12 @@ public final class TokenStripper {
     /** Default patterns for common dynamic tokens. */
     private static final List<Pattern> DEFAULT_PATTERNS = createDefaultPatterns();
 
+    /** A request or trace identifier with its value. */
+    private static final Pattern REQUEST_ID_PATTERN =
+            Pattern.compile(
+                    "\"(?:request|trace|correlation|span)[_-]?id\"\\s*:\\s*(?:\"[^\"]*\"|\\d+)",
+                    Pattern.CASE_INSENSITIVE);
+
     /** Creates the default list of token stripping patterns. */
     private static List<Pattern> createDefaultPatterns() {
         List<Pattern> patterns = new ArrayList<>();
@@ -87,7 +93,9 @@ public final class TokenStripper {
                 p ->
                         p.pattern().startsWith("[0-9a-f]{8}-")
                                 || p.pattern().startsWith("\\d{4}-")
-                                || p.pattern().startsWith("\"time"));
+                                || p.pattern().startsWith("\"time\""));
+        // These keys change on each response. They do not identify a record.
+        patterns.add(REQUEST_ID_PATTERN);
         return patterns;
     }
 

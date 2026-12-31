@@ -26,6 +26,9 @@ import org.parosproxy.paros.network.HttpMessage;
 /** Compares original and test responses and produces explainable enforcement outcomes. */
 public class EnforcementDetector {
 
+    /** Reason for equal content that looks like a login page or a challenge page. */
+    public static final String SAME_BLOCK_PAGE = "SAME_CONTENT_LOOKS_LIKE_BLOCK_PAGE";
+
     public static EnforcementStatus detect(
             HttpMessage original,
             HttpMessage test,
@@ -74,13 +77,22 @@ public class EnforcementDetector {
 
         ResponseClassifier.ResponseClass origClass = ResponseClassifier.classify(original);
         ResponseClassifier.ResponseClass testClass = ResponseClassifier.classify(test);
-        // Text heuristics must not reject protected content that both users received.
+        // Equal content that looks like a block page can be protected content. Do not decide
+        // here. The caller can compare it with the unauthenticated replay.
         if (isSameContent(original, test, origStatus, testStatus)
                 && (origClass == ResponseClassifier.ResponseClass.WAF_CHALLENGE
                         || (origClass == ResponseClassifier.ResponseClass.LOGIN_PAGE
                                 && hasSignOutText(original)))) {
-            origClass = ResponseClassifier.ResponseClass.SUCCESS;
-            testClass = ResponseClassifier.ResponseClass.SUCCESS;
+            if (rules != null && !rules.isEmpty() && evaluateRules(test, rules, useAndLogic)) {
+                return outcome(
+                        EnforcementStatus.ENFORCED,
+                        DetectionOutcome.Confidence.HIGH,
+                        "DETECTOR_RULE_MATCH");
+            }
+            return outcome(
+                    EnforcementStatus.UNDETERMINED,
+                    DetectionOutcome.Confidence.LOW,
+                    SAME_BLOCK_PAGE);
         }
         if (origClass == ResponseClassifier.ResponseClass.NETWORK_ERROR
                 || origClass == ResponseClassifier.ResponseClass.SERVER_ERROR

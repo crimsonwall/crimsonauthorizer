@@ -269,6 +269,8 @@ public class AuthorizationResult {
     public EnforcementStatus getWorstStatus() {
         EnforcementStatus worst = null;
         boolean sawSkipped = false;
+        boolean userSkipped = false;
+        boolean userTested = false;
 
         if (unauthenticatedStatus != null) {
             if (unauthenticatedStatus == EnforcementStatus.SKIPPED) {
@@ -285,9 +287,16 @@ public class AuthorizationResult {
             }
             if (s == EnforcementStatus.SKIPPED) {
                 sawSkipped = true;
+                userSkipped = true;
                 continue;
             }
+            userTested = true;
             worst = worst == null ? s : worseOf(worst, s);
+        }
+
+        // Do not show "Enforced" when no test user ran. Only the unauthenticated replay ran.
+        if (userSkipped && !userTested && worst == EnforcementStatus.ENFORCED) {
+            return EnforcementStatus.SKIPPED;
         }
 
         if (worst != null) {
