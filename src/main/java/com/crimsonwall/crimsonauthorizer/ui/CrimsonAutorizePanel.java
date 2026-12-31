@@ -17,6 +17,7 @@
  */
 package com.crimsonwall.crimsonauthorizer.ui;
 
+import org.zaproxy.zap.utils.ZapHtmlLabel;
 import java.awt.BorderLayout;
 import java.awt.CardLayout;
 import java.awt.Color;
@@ -306,7 +307,9 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
         egbc.gridy = 0;
         egbc.insets = new Insets(10, 10, 10, 10);
         egbc.anchor = GridBagConstraints.CENTER;
-        emptyLabel = new JLabel("", javax.swing.SwingConstants.CENTER);
+        // The text is fixed. ZAP shows HTML only in this label type.
+        emptyLabel = new ZapHtmlLabel("");
+        emptyLabel.setHorizontalAlignment(javax.swing.SwingConstants.CENTER);
         emptyLabel.setVerticalAlignment(javax.swing.SwingConstants.CENTER);
         emptyLabel.setBorder(BorderFactory.createEmptyBorder(20, 30, 10, 30));
         emptyLabel.setForeground(UIManager.getColor("Label.disabledForeground"));

@@ -2,9 +2,11 @@
 
 All notable changes to this add-on will be documented in this file.
 
-## Unreleased
+## [1.1.2] - 2026-12-31
 
 ### Fixed
+- The options page fits the options window. Long text wraps.
+- The empty results text shows as formatted text, not as HTML source.
 - A test user is bound to a host only when the request carries one of the user's headers.
 - You can see and edit the host list of each user. The API `addUser` accepts `hosts`.
 - A header edit keeps the host list.

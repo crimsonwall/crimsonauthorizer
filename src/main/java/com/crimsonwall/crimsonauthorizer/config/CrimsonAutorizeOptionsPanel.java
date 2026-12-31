@@ -17,6 +17,7 @@
  */
 package com.crimsonwall.crimsonauthorizer.config;
 
+import com.crimsonwall.crimsonauthorizer.ui.WrapText;
 import java.awt.BorderLayout;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
@@ -91,7 +92,7 @@ public final class CrimsonAutorizeOptionsPanel extends AbstractParamPanel {
         gbc.fill = GridBagConstraints.HORIZONTAL;
         gbc.weightx = 1.0;
 
-        JLabel note = new JLabel(Constant.messages.getString("crimsonautorize.options.note"));
+        WrapText note = new WrapText(Constant.messages.getString("crimsonautorize.options.note"));
         note.setForeground(javax.swing.UIManager.getColor("Label.disabledForeground"));
         panel.add(note, gbc);
         gbc.gridy++;
@@ -244,8 +245,7 @@ public final class CrimsonAutorizeOptionsPanel extends AbstractParamPanel {
         fgbc.weightx = 1.0;
 
         JPanel thresholdHeader = new JPanel(new BorderLayout());
-        thresholdHeader.add(new JLabel(
-                Constant.messages.getString("crimsonautorize.options.similarityThreshold")),
+        thresholdHeader.add(new WrapText(Constant.messages.getString("crimsonautorize.options.similarityThreshold")),
                 BorderLayout.WEST);
         bodySimilarityThresholdValueLabel = new JLabel("100%");
         thresholdHeader.add(bodySimilarityThresholdValueLabel, BorderLayout.EAST);
@@ -265,8 +265,7 @@ public final class CrimsonAutorizeOptionsPanel extends AbstractParamPanel {
         fuzzyPanel.add(bodySimilarityThresholdSlider, fgbc);
 
         fgbc.gridy = 2;
-        fuzzyPanel.add(new JLabel(
-                Constant.messages.getString("crimsonautorize.options.bodyStripRegexes")), fgbc);
+        fuzzyPanel.add(new WrapText(Constant.messages.getString("crimsonautorize.options.bodyStripRegexes")), fgbc);
 
         fgbc.gridy = 3;
         bodyStripRegexesTextArea = new JTextArea(3, 30);
@@ -291,12 +290,10 @@ public final class CrimsonAutorizeOptionsPanel extends AbstractParamPanel {
         hgbc.gridwidth = 2;
 
         hgbc.gridwidth = 1;
-        headersPanel.add(new JLabel(
-                Constant.messages.getString("crimsonautorize.options.headersToStrip.exact")), hgbc);
+        headersPanel.add(new WrapText(Constant.messages.getString("crimsonautorize.options.headersToStrip.exact")), hgbc);
         hgbc.gridx = 1;
         hgbc.gridwidth = 1;
-        headersPanel.add(new JLabel(
-                Constant.messages.getString("crimsonautorize.options.headersToStrip.regex")), hgbc);
+        headersPanel.add(new WrapText(Constant.messages.getString("crimsonautorize.options.headersToStrip.regex")), hgbc);
 
         hgbc.gridy = 1;
         hgbc.gridx = 0;

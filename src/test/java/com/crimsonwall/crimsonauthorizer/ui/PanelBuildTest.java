@@ -104,6 +104,9 @@ class PanelBuildTest {
                         ExtensionCrimsonAutorize extension = extension(options);
                         assertNotNull(extension.getMainPanel());
                         extension.getMainPanel().loadFromOptions();
+                        // ZAP shows HTML in a plain JLabel as text.
+                        assertEquals(
+                                List.of(), LayoutCheck.literalHtml(extension.getMainPanel()));
                         options.getOptionsPanel().initParam(null);
                         options.getOptionsPanel().validateParam(null);
                         options.getOptionsPanel().saveParam(null);
