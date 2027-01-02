@@ -1415,6 +1415,10 @@ public final class UserManagementPanel extends JPanel {
                                 validationTestLabel.setText(Constant.messages.getString(
                                         "crimsonautorize.users.validation.invalid"));
                                 break;
+                            case BLOCKED:
+                                validationTestLabel.setText(Constant.messages.getString(
+                                        "crimsonautorize.users.validation.blocked"));
+                                break;
                             case NOT_CONFIGURED:
                                 validationTestLabel.setText(Constant.messages.getString(
                                         "crimsonautorize.users.validation.notConfigured"));

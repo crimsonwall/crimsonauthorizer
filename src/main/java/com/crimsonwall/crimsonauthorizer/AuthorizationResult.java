@@ -265,6 +265,26 @@ public class AuthorizationResult {
         return Collections.unmodifiableMap(userResults);
     }
 
+    /** Reason code: the tester stopped the run before this test. */
+    static final String STOPPED = "STOPPED";
+
+    /** Reason code: the run used all of its request budget before this test. */
+    static final String REQUEST_BUDGET = "REQUEST_BUDGET";
+
+    // True for a reason that ends a run. Such a test was never sent.
+    private static boolean endsRun(String reason) {
+        return STOPPED.equals(reason)
+                || REQUEST_BUDGET.equals(reason)
+                || ModeGuard.SAFE_MODE.equals(reason)
+                || ModeGuard.PROTECTED_MODE.equals(reason);
+    }
+
+    /** True when Stop, the ZAP mode or the request budget prevented one or more tests. */
+    boolean isIncomplete() {
+        return endsRun(unauthenticatedReasons)
+                || userResults.values().stream().anyMatch(r -> endsRun(r.getReasonCodes()));
+    }
+
     /** Returns the worst-case enforcement status across all tests, ignoring DISABLED/SKIPPED. */
     public EnforcementStatus getWorstStatus() {
         EnforcementStatus worst = null;
@@ -295,7 +315,9 @@ public class AuthorizationResult {
         }
 
         // Do not show "Enforced" when no test user ran. Only the unauthenticated replay ran.
-        if (userSkipped && !userTested && worst == EnforcementStatus.ENFORCED) {
+        // Do not show it when the run ended before all tests.
+        if (((userSkipped && !userTested) || isIncomplete())
+                && worst == EnforcementStatus.ENFORCED) {
             return EnforcementStatus.SKIPPED;
         }
 

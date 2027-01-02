@@ -71,6 +71,16 @@ public class PopupMenuSendToCrimson extends PopupMenuItemHttpMessageContainer {
             return;
         }
 
+        // The ZAP mode can refuse the request. Say so, and do not submit.
+        if (extension.getModeRefusal(msg) != null) {
+            JOptionPane.showMessageDialog(
+                    View.getSingleton().getMainFrame(),
+                    Constant.messages.getString("crimsonautorize.popup.modeBlocked"),
+                    MENU_TEXT,
+                    JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+
         if (!ensureActive()) {
             return;
         }
@@ -123,7 +133,10 @@ public class PopupMenuSendToCrimson extends PopupMenuItemHttpMessageContainer {
         if (submitted == 0) {
             JOptionPane.showMessageDialog(
                     View.getSingleton().getMainFrame(),
-                    Constant.messages.getString("crimsonautorize.popup.allSkipped"),
+                    Constant.messages.getString(
+                            messages.stream().anyMatch(m -> extension.getModeRefusal(m) != null)
+                                    ? "crimsonautorize.popup.modeBlocked"
+                                    : "crimsonautorize.popup.allSkipped"),
                     MENU_TEXT,
                     JOptionPane.WARNING_MESSAGE);
         }

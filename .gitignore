@@ -2,4 +2,6 @@ build/
 .gradle/
 *.class
 *.jar
+# The build needs the Gradle wrapper.
+!gradle/wrapper/gradle-wrapper.jar
 java_files.txt

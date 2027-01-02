@@ -2,6 +2,27 @@
 
 All notable changes to this add-on will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- The add-on loads in ZAP with no window when a display is set but not available.
+- Users and results of a "Save as" copy do not stay when you open the original again.
+
+### Added
+
+- MCP tools for AI clients. They load only when the ZAP MCP add-on is installed. Results are redacted.
+- Test results are published on the ZAP event bus, for example for Crimson Assist.
+
+### Fixed
+- The add-on follows the ZAP mode. Safe mode sends no request and stops the tests.
+- Protected mode sends only URLs in scope. This includes the session validation URL.
+- A user who was not verified because of the ZAP mode is not shown as enforced.
+- The test uses a copy of the request. Other add-ons cannot change the baseline.
+- Stop and a session change end a running test before the next request.
+- A test that ended early is not shown as enforced. A re-test that ended early keeps the old result.
+- An unload leaves no event publisher behind.
+
 ## [1.1.2] - 2026-12-31
 
 ### Fixed

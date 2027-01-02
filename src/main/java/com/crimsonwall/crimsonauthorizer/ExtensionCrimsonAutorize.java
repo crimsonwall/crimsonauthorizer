@@ -117,8 +117,20 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
     /** Requests that were not tested because they look destructive. */
     private final AtomicInteger destructiveSkips = new AtomicInteger();
 
+    /** Requests that the ZAP mode did not permit. */
+    private final AtomicInteger modeSkips = new AtomicInteger();
+
+    /** Guards the event publisher against a worker that still runs during an unload. */
+    private final Object publishLock = new Object();
+
+    /** True after unload. No event goes out then. */
+    private boolean publishClosed;
+
     /** The ZAP session that owns the users and results. */
     private volatile long sessionId = -1;
+
+    /** Shows if a session change was a save or an open. */
+    private final SessionData sessionData = new SessionData();
 
     public ExtensionCrimsonAutorize() {
         super(NAME);
@@ -153,12 +165,17 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
                 new SessionChangedListener() {
                     @Override
                     public void sessionChanged(Session session) {
+                        // A "Save as" copy keeps the ID. The data shows another session.
+                        if (!sessionData.isSame(session)) {
+                            sessionId = -1;
+                        }
                         onSessionChanged(session == null ? -1 : session.getSessionId());
                     }
 
                     @Override
                     public void sessionAboutToChange(Session session) {
-                        // Nothing to do. The change is handled after it happens.
+                        // ZAP can give null here. Read the session that is open now.
+                        sessionData.remember(Model.getSingleton().getSession());
                     }
 
                     @Override
@@ -171,26 +188,25 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
 
                     @Override
                     public void sessionModeChanged(Control.Mode mode) {
-                        // Not used.
+                        onModeChanged(mode);
                     }
                 });
         try {
             Session current = Model.getSingleton().getSession();
             sessionId = current == null ? -1 : current.getSessionId();
+            sessionData.remember(current);
         } catch (RuntimeException e) {
             LOGGER.debug("No session at hook time", e);
         }
         extensionHook.addHttpSenderListener(this);
         extensionHook.addApiImplementor(api);
 
-        if (extensionHook.getHookMenu() != null) {
+        if (hasView()) {
+            // A menu item is a Swing object. With no window it stops the load of the add-on.
             extensionHook.getHookMenu().addPopupMenuItem(
                     new com.crimsonwall.crimsonauthorizer.ui.PopupMenuSendToCrimson(this));
             extensionHook.getHookMenu().addPopupMenuItem(
                     new com.crimsonwall.crimsonauthorizer.ui.PopupMenuAddUserFromRequest(this));
-        }
-
-        if (hasView()) {
             extensionHook.getHookView().addWorkPanel(getMainPanel());
             extensionHook.getHookView().addOptionPanel(options.getOptionsPanel());
             options.getOptionsPanel().setOnOptionsSaved(this::handleOptionsChanged);
@@ -222,8 +238,48 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
         droppedRequests.set(0);
         hostSkips.set(0);
         destructiveSkips.set(0);
+        modeSkips.set(0);
         refreshUsersTab();
         refreshTableColumns();
+    }
+
+    // Safe mode permits no request, so stop all runs. The status bar then shows the reason.
+    void onModeChanged(Control.Mode mode) {
+        if (mode == Control.Mode.safe) {
+            LOGGER.warn("ZAP is in Safe mode. Crimson Authorizer stops and sends no request.");
+            stopTesting();
+        }
+        if (hasView() && mainPanel != null) {
+            javax.swing.SwingUtilities.invokeLater(() -> mainPanel.refreshStatus());
+        }
+    }
+
+    /** True when ZAP is in Safe mode. */
+    public boolean isSafeModeActive() {
+        return ModeGuard.isSafeMode();
+    }
+
+    /** Gives the reason code when the ZAP mode does not permit this request, else null. */
+    public String getModeRefusal(HttpMessage msg) {
+        return ModeGuard.reasonFor(msg);
+    }
+
+    // Counts and logs a request that the ZAP mode refuses. Returns true for a refusal.
+    private boolean refusedByMode(HttpMessage msg) {
+        String reason = ModeGuard.reasonFor(msg);
+        if (reason == null) {
+            return false;
+        }
+        modeSkips.incrementAndGet();
+        LOGGER.warn("Request not tested, {}: {}", reason, safeUrl(msg));
+        if (hasView() && mainPanel != null) {
+            javax.swing.SwingUtilities.invokeLater(() -> mainPanel.refreshStatus());
+        }
+        return true;
+    }
+
+    public int getModeSkips() {
+        return modeSkips.get();
     }
 
     /** True when an unbound user can bind to the host of this request. */
@@ -363,17 +419,37 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
         super.unload();
 
         fullTestCancelled = true;
-        if (threadPool != null) {
-            // Drop waiting work at once. A long wait here would block the user interface.
-            threadPool.shutdownNow();
-            try {
-                threadPool.awaitTermination(2, TimeUnit.SECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+        // Workers that still run send no more requests.
+        stopEpoch.incrementAndGet();
+        try {
+            if (threadPool != null) {
+                // Drop waiting work at once. A long wait here would block the user interface.
+                threadPool.shutdownNow();
+                try {
+                    threadPool.awaitTermination(2, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        } finally {
+            // Close the publisher last. A worker must not register it again.
+            synchronized (publishLock) {
+                publishClosed = true;
+                CoverageEvents.close();
             }
         }
 
         LOGGER.info("Crimson Authorizer extension unloaded");
+    }
+
+    // Tells other add-ons that this request was tested.
+    private void publishCoverage(AuthorizationResult result) {
+        synchronized (publishLock) {
+            if (!publishClosed) {
+                CoverageEvents.publish(
+                        "WSTG-ATHZ-02", result.getMethod(), result.getUrl(), "", true);
+            }
+        }
     }
 
     @Override
@@ -449,6 +525,11 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
             return;
         }
 
+        // This check is before deduplication. A refused request is not "seen".
+        if (refusedByMode(msg)) {
+            return;
+        }
+
         // Check if thread pool queue is full to prevent overwhelming the system
         if (isQueueFull()) {
             countDropped(safeUrl(msg));
@@ -479,17 +560,21 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
             return false;
         }
         try {
+            // Copy now. A later listener can change the response of the live message.
+            HttpMessage copy = msg.cloneAll();
+            // The copy has no history reference. Alerts can need it.
+            copy.setHistoryRef(msg.getHistoryRef());
             threadPool.submit(
                     () -> {
                         try {
                             if (epoch == stopEpoch.get()) {
-                                processMessage(msg, generation);
+                                processMessage(copy, generation, epoch);
                             }
                         } finally {
                             queuedBytes.addAndGet(-size);
                         }
                     });
-        } catch (RejectedExecutionException e) {
+        } catch (RuntimeException e) {
             queuedBytes.addAndGet(-size);
             throw e;
         }
@@ -683,11 +768,16 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
     }
 
     /** Process an intercepted message: snapshot config, replay with modified creds, store result. */
-    private void processMessage(HttpMessage msg, long generation) {
-        processMessage(msg, generation, RunPolicy.unlimited());
+    private void processMessage(HttpMessage msg, long generation, long epoch) {
+        processMessage(
+                msg, generation, RunPolicy.unlimited().stopWhen(() -> epoch != stopEpoch.get()));
     }
 
     private void processMessage(HttpMessage msg, long generation, RunPolicy policy) {
+        // The mode can change while a request waits in the queue.
+        if (refusedByMode(msg)) {
+            return;
+        }
         try {
             // Snapshot current configuration for consistency
             List<AuthCredentials> userSnapshot = new ArrayList<>(options.getUsers());
@@ -732,6 +822,10 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
                     added = true;
                 }
                 if (added) {
+                    // A run that ended early did not complete the test.
+                    if (!result.isIncomplete()) {
+                        publishCoverage(result);
+                    }
                     countHostSkips(result);
                     notifyResultAdded(result);
                     if (result.getWorstStatus() == EnforcementStatus.BYPASSED && options.isEnableAlerts()) {
@@ -825,6 +919,7 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
         droppedRequests.set(0);
         hostSkips.set(0);
         destructiveSkips.set(0);
+        modeSkips.set(0);
         seenSignatures.clear();
         SessionValidator.clearCache();
         AlertRaiser.clearRaisedAlerts();
@@ -839,7 +934,7 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
      * @return true if the message was submitted for testing, false if rejected.
      */
     public boolean submitForTesting(HttpMessage msg) {
-        if (msg == null || threadPool == null) {
+        if (msg == null || threadPool == null || refusedByMode(msg)) {
             return false;
         }
         if (isQueueFull()) {
@@ -918,6 +1013,9 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
             LOGGER.warn("Cannot re-test null result or result with no original message");
             return;
         }
+        if (refusedByMode(oldResult.getOriginalMessage())) {
+            return;
+        }
         if (isQueueFull()) {
             LOGGER.warn("Testing queue full, cannot re-test {}", oldResult.getUrl());
             return;
@@ -957,7 +1055,7 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
                             bodyStripRegexes,
                             replaceDynamicTokens,
                             useZapUsers,
-                            RunPolicy.unlimited());
+                            RunPolicy.unlimited().stopWhen(() -> epoch != stopEpoch.get()));
 
                     if (newResult != null) {
                         AccessMatrixEvaluator.apply(newResult, matrixRules);
@@ -966,11 +1064,16 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
                         newResult.setManualVerdict(oldResult.getManualVerdict());
                         newResult.setNotes(oldResult.getNotes());
                         boolean replaced = false;
+                        // An incomplete run must not replace a stored result.
+                        if (newResult.isIncomplete()) {
+                            LOGGER.warn("Re-test did not complete, old result kept: {}",
+                                    newResult.getUrl());
+                        }
                         synchronized (resultsLock) {
                             if (generation != resultsGeneration.get()) {
                                 return;
                             }
-                            for (int i = 0; i < results.size(); i++) {
+                            for (int i = 0; !newResult.isIncomplete() && i < results.size(); i++) {
                                 if (results.get(i).getId() == oldResult.getId()) {
                                     results.set(i, newResult);
                                     replaced = true;
@@ -991,7 +1094,7 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
                                     newResult.getOriginalMessage(), newResult, "Retest");
                         }
 
-                        LOGGER.info("Re-test completed for URL: {}", newResult.getUrl());
+                        LOGGER.info("Re-test ended for URL: {}", newResult.getUrl());
                     }
                 } catch (Exception e) {
                     LOGGER.error("Error re-testing result for URL: {}", oldResult.getUrl(), e);
@@ -1063,6 +1166,10 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
         if (messages == null || messages.isEmpty()) {
             return 0;
         }
+        if (ModeGuard.isSafeMode()) {
+            LOGGER.warn("ZAP is in Safe mode, full test not started");
+            return 0;
+        }
         // The filters reject every request then. A run would show progress and no results.
         if (isScopeMissing()) {
             LOGGER.warn("No scope and no allowed host, full test not started");
@@ -1084,11 +1191,13 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
         LOGGER.info("Starting full application test for {} selected requests", messages.size());
 
         final long generation = resultsGeneration.get();
+        final long epoch = stopEpoch.get();
         final int delay = Math.max(0, Math.min(5000, delayMs));
         try {
             threadPool.submit(() -> runFullTest(
                     messages,
                     generation,
+                    epoch,
                     delay,
                     safeMethodsOnlyOverride,
                     excludeLogoutPathsOverride));
@@ -1106,15 +1215,19 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
     private void runFullTest(
             List<HttpMessage> messages,
             long generation,
+            long epoch,
             int delayMs,
             boolean safeMethodsOnlyOverride,
             boolean excludeLogoutPathsOverride) {
         HttpSender sender = new HttpSender(HttpSender.MANUAL_REQUEST_INITIATOR);
-        RunPolicy policy = new RunPolicy(delayMs, options.getMaxRequestsPerRun());
+        RunPolicy policy =
+                new RunPolicy(delayMs, options.getMaxRequestsPerRun())
+                        .stopWhen(() -> fullTestCancelled || epoch != stopEpoch.get());
         int index = 0;
         try {
             for (HttpMessage original : messages) {
-                if (fullTestCancelled
+                if (policy.isStopped()
+                        || ModeGuard.isSafeMode()
                         || Thread.currentThread().isInterrupted()
                         || !policy.canSend()) {
                     if (!policy.canSend()) {
@@ -1137,7 +1250,15 @@ public final class ExtensionCrimsonAutorize extends ExtensionAdaptor implements 
                     if (!policy.canSend()) {
                         break;
                     }
+                    // Protected mode skips an out of scope request and continues.
+                    if (refusedByMode(baseline)) {
+                        continue;
+                    }
                     policy.waitTurn();
+                    // The tester can stop the run during the delay.
+                    if (policy.isStopped()) {
+                        break;
+                    }
                     AuthorizationTester.send(sender, baseline);
                     policy.recordResponse(baseline);
                     processMessage(baseline, generation, policy);

@@ -18,6 +18,7 @@
 package com.crimsonwall.crimsonauthorizer;
 
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import org.parosproxy.paros.network.HttpMessage;
 
 /**
@@ -32,6 +33,9 @@ public class RunPolicy {
     private volatile long backoffUntil = 0L;
     private long currentBackoffMs = 2000L;
 
+    /** Says if the tester stopped this run. */
+    private volatile BooleanSupplier stopped = () -> false;
+
     public RunPolicy(int delayMs, int maxRequests) {
         this.delayMs = Math.max(0, Math.min(60000, delayMs));
         this.maxRequests = Math.max(0, maxRequests);
@@ -40,6 +44,17 @@ public class RunPolicy {
 
     public static RunPolicy unlimited() {
         return new RunPolicy(0, 0);
+    }
+
+    /** Sets the condition that ends this run. */
+    RunPolicy stopWhen(BooleanSupplier condition) {
+        this.stopped = condition;
+        return this;
+    }
+
+    /** True when the run must send no more requests. */
+    boolean isStopped() {
+        return stopped.getAsBoolean();
     }
 
     public boolean canSend() {

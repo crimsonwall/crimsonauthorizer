@@ -48,7 +48,9 @@ public final class SessionValidator {
         VALID,
         INVALID,
         ERROR,
-        NOT_CONFIGURED
+        NOT_CONFIGURED,
+        /** The ZAP mode does not permit the request. The session is not checked. */
+        BLOCKED
     }
 
     /** Cache of validation results with timestamps and captured tokens. */
@@ -64,8 +66,13 @@ public final class SessionValidator {
      * false INVALID_SESSION verdicts.
      */
     public static boolean isValidSession(AuthCredentials user, HttpMessage originalMessage) {
+        return check(user) != ValidationStatus.INVALID;
+    }
+
+    /** Gives the session state of a user. Only VALID and INVALID go into the cache. */
+    static ValidationStatus check(AuthCredentials user) {
         if (user == null || !user.isValidationEnabled()) {
-            return true;
+            return ValidationStatus.NOT_CONFIGURED;
         }
 
         String validationUrl = user.getValidationUrl();
@@ -75,7 +82,7 @@ public final class SessionValidator {
                 || validationUrl.trim().isEmpty()
                 || validationRegex == null
                 || validationRegex.trim().isEmpty()) {
-            return true;
+            return ValidationStatus.NOT_CONFIGURED;
         }
 
         String cacheKey = buildCacheKey(user);
@@ -83,20 +90,23 @@ public final class SessionValidator {
 
         CachedValidationResult cached = validationCache.get(cacheKey);
         if (cached != null && (now - cached.timestamp) < DEFAULT_TTL_MS) {
-            return cached.isValid;
+            return cached.isValid ? ValidationStatus.VALID : ValidationStatus.INVALID;
         }
 
         ValidationOutcome outcome = performValidation(user, validationUrl, validationRegex);
-        if (outcome.status == ValidationStatus.ERROR
-                || outcome.status == ValidationStatus.NOT_CONFIGURED) {
-            return true;
+        if (isResult(outcome.status)) {
+            cacheOutcome(
+                    cacheKey,
+                    System.currentTimeMillis(),
+                    outcome.status == ValidationStatus.VALID,
+                    outcome.tokens);
         }
+        return outcome.status;
+    }
 
-        boolean isValid = outcome.status == ValidationStatus.VALID;
-        long completedAt = System.currentTimeMillis();
-        cacheOutcome(cacheKey, completedAt, isValid, outcome.tokens);
-
-        return isValid;
+    // True when the server gave an answer about the session.
+    private static boolean isResult(ValidationStatus status) {
+        return status == ValidationStatus.VALID || status == ValidationStatus.INVALID;
     }
 
     /**
@@ -124,8 +134,7 @@ public final class SessionValidator {
 
         ValidationOutcome outcome = performValidation(
                 user, validationUrl, user.getValidationMatchRegex());
-        if (outcome.status != ValidationStatus.ERROR
-                && outcome.status != ValidationStatus.NOT_CONFIGURED) {
+        if (isResult(outcome.status)) {
             cacheOutcome(cacheKey, System.currentTimeMillis(),
                     outcome.status == ValidationStatus.VALID, outcome.tokens);
             tokens.putAll(outcome.tokens);
@@ -202,6 +211,14 @@ public final class SessionValidator {
             }
 
             validationMsg.setUserObject(AuthorizationTester.REPLAY_MARKER);
+
+            // The validation URL is not the tested URL. Apply the mode rule to it also.
+            String blocked = ModeGuard.reasonFor(validationMsg);
+            if (blocked != null) {
+                LOGGER.warn("Session validation for user '{}' not sent: {}",
+                        user.getUserName(), blocked);
+                return new ValidationOutcome(ValidationStatus.BLOCKED, Collections.emptyMap());
+            }
 
             HttpSender sender = new HttpSender(HttpSender.MANUAL_REQUEST_INITIATOR);
             sender.setUseCookies(false);

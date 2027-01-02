@@ -311,6 +311,15 @@ public final class SettingsPanel extends JPanel {
                     JOptionPane.INFORMATION_MESSAGE);
             return;
         }
+        // Safe mode permits no request. Say so, and do not start.
+        if (extension.isSafeModeActive()) {
+            JOptionPane.showMessageDialog(
+                    this,
+                    Constant.messages.getString("crimsonautorize.warning.safeMode"),
+                    Constant.messages.getString("crimsonautorize.fulltest.dialog.title"),
+                    JOptionPane.WARNING_MESSAGE);
+            return;
+        }
         // Without a scope, every request is rejected. Say so, and do not start.
         if (extension.isScopeMissing()) {
             JOptionPane.showMessageDialog(

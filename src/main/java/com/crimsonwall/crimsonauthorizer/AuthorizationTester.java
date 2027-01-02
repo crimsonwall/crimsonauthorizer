@@ -73,12 +73,25 @@ public class AuthorizationTester {
     }
 
     static void send(HttpSender sender, HttpMessage msg) throws java.io.IOException {
+        // The last check. The mode can change during a run.
+        String blocked = ModeGuard.reasonFor(msg);
+        if (blocked != null) {
+            throw new java.io.IOException("Request not sent: " + blocked);
+        }
         SENDING.set(true);
         try {
             sender.sendAndReceive(msg);
         } finally {
             SENDING.remove();
         }
+    }
+
+    // Gives the reason code when a request must not go out now. Returns null when it can go.
+    private static String refusal(HttpMessage msg, RunPolicy policy) {
+        if (Thread.currentThread().isInterrupted() || (policy != null && policy.isStopped())) {
+            return AuthorizationResult.STOPPED;
+        }
+        return ModeGuard.reasonFor(msg);
     }
 
     private static HttpSender newSender() {
@@ -102,6 +115,9 @@ public class AuthorizationTester {
             }
             if (policy != null) {
                 policy.waitTurn();
+            }
+            if (refusal(fresh, policy) != null) {
+                return original;
             }
             transport.send(newSender(), fresh);
             if (policy != null) {
@@ -153,10 +169,8 @@ public class AuthorizationTester {
                     bodySimilarityThreshold, bodyStripRegexes, policy, second);
         }
 
+        // A stopped run still visits each user, so that the result shows who was not tested.
         for (AuthCredentials user : users) {
-            if (Thread.currentThread().isInterrupted()) {
-                break;
-            }
             if (user == null) {
                 continue;
             }
@@ -200,11 +214,16 @@ public class AuthorizationTester {
             }
 
             if (policy != null && !policy.canSend()) {
-                result.setUnauthenticatedStatus(EnforcementStatus.SKIPPED);
+                skipUnauthenticated(result, AuthorizationResult.REQUEST_BUDGET);
                 return;
             }
             if (policy != null) {
                 policy.waitTurn();
+            }
+            String blocked = refusal(unauthMsg, policy);
+            if (blocked != null) {
+                skipUnauthenticated(result, blocked);
+                return;
             }
             unauthMsg.setUserObject(REPLAY_MARKER);
             transport.send(sender, unauthMsg);
@@ -233,6 +252,20 @@ public class AuthorizationTester {
         }
     }
 
+    private static void skipUnauthenticated(AuthorizationResult result, String reason) {
+        result.setUnauthenticatedStatus(EnforcementStatus.SKIPPED);
+        result.setUnauthenticatedReasons(reason);
+    }
+
+    private static void skipUser(
+            AuthCredentials user, AuthorizationResult result, String reason) {
+        AuthorizationResult.UserTestResult skipped =
+                new AuthorizationResult.UserTestResult(
+                        user.getUserName(), null, EnforcementStatus.SKIPPED);
+        skipped.setReasonCodes(reason);
+        result.addUserResult(skipped);
+    }
+
     private void testUser(
             HttpSender sender,
             HttpMessage original,
@@ -251,8 +284,13 @@ public class AuthorizationTester {
 
         try {
             if (policy != null && !policy.canSend()) {
-                result.addUserResult(new AuthorizationResult.UserTestResult(
-                        user.getUserName(), null, EnforcementStatus.SKIPPED));
+                skipUser(user, result, AuthorizationResult.REQUEST_BUDGET);
+                return;
+            }
+            // Check before the session validation, because that sends a request.
+            String ended = refusal(original, policy);
+            if (ended != null) {
+                skipUser(user, result, ended);
                 return;
             }
             String host = original.getRequestHeader().getURI().getHost();
@@ -262,7 +300,8 @@ public class AuthorizationTester {
                 return;
             }
             // Check session validity before testing
-            if (!SessionValidator.isValidSession(user, original)) {
+            SessionValidator.ValidationStatus session = SessionValidator.check(user);
+            if (session == SessionValidator.ValidationStatus.INVALID) {
                 LOGGER.debug("User '{}' session invalid, marking as INVALID_SESSION for {}",
                         user.getUserName(), result.getUrl());
                 result.addUserResult(
@@ -272,7 +311,9 @@ public class AuthorizationTester {
             }
 
             Map<String, String> tokenReplacements = Collections.emptyMap();
-            if (replaceDynamicTokens && DynamicTokenHelper.hasTokens(original)) {
+            if (replaceDynamicTokens
+                    && DynamicTokenHelper.hasTokens(original)
+                    && refusal(original, policy) == null) {
                 tokenReplacements = SessionValidator.getUserTokens(user);
             }
             HttpMessage userMsg =
@@ -304,6 +345,11 @@ public class AuthorizationTester {
 
             if (policy != null) {
                 policy.waitTurn();
+            }
+            String blocked = refusal(userMsg, policy);
+            if (blocked != null) {
+                skipUser(user, result, blocked);
+                return;
             }
             userMsg.setUserObject(REPLAY_MARKER);
             if (useZapUsers) {
@@ -339,6 +385,13 @@ public class AuthorizationTester {
                 confidence = DetectionOutcome.Confidence.LOW;
                 reasons = "CSRF_TOKEN_NOT_REPLACED";
             }
+            // The ZAP mode refused the validation. An expired session can look like a pass.
+            if (status == EnforcementStatus.ENFORCED
+                    && session == SessionValidator.ValidationStatus.BLOCKED) {
+                status = EnforcementStatus.UNDETERMINED;
+                confidence = DetectionOutcome.Confidence.LOW;
+                reasons = "SESSION_NOT_VERIFIED";
+            }
 
             int responseLength =
                     userMsg.getResponseBody() != null ? userMsg.getResponseBody().length() : 0;
@@ -371,11 +424,7 @@ public class AuthorizationTester {
     }
 
     private static void skipHost(AuthCredentials user, AuthorizationResult result) {
-        AuthorizationResult.UserTestResult skipped =
-                new AuthorizationResult.UserTestResult(
-                        user.getUserName(), null, EnforcementStatus.SKIPPED);
-        skipped.setReasonCodes(HOST_NOT_ALLOWED);
-        result.addUserResult(skipped);
+        skipUser(user, result, HOST_NOT_ALLOWED);
     }
 
     // The user got the same block page as the baseline. The page is protected content when the
@@ -479,6 +528,9 @@ public class AuthorizationTester {
                 }
                 if (policy != null) {
                     policy.waitTurn();
+                }
+                if (refusal(again, policy) != null) {
+                    return null;
                 }
                 again.setUserObject(REPLAY_MARKER);
                 transport.send(sender, again);

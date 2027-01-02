@@ -229,6 +229,15 @@ public final class CrimsonAutorizeAPI extends ApiImplementor {
                     if (target == null) {
                         throw new ApiException(ApiException.Type.DOES_NOT_EXIST, "result id " + id);
                     }
+                    // Tell the caller why nothing runs.
+                    String refused = target.getOriginalMessage() == null
+                            ? null
+                            : extension.getModeRefusal(target.getOriginalMessage());
+                    if (refused != null) {
+                        throw new ApiException(
+                                ApiException.Type.MODE_VIOLATION,
+                                "Not sent, the ZAP mode does not permit it: " + refused);
+                    }
                     extension.retest(target);
                     return ApiResponseElement.OK;
                 }
@@ -238,6 +247,11 @@ public final class CrimsonAutorizeAPI extends ApiImplementor {
                     boolean inScopeOnly = params.has("inScopeOnly")
                             ? getBooleanParam(params, "inScopeOnly")
                             : true;
+                    if (extension.isSafeModeActive()) {
+                        throw new ApiException(
+                                ApiException.Type.MODE_VIOLATION,
+                                "ZAP is in Safe mode, so nothing is tested");
+                    }
                     // Tell the caller why nothing can be tested.
                     if (extension.isScopeMissing()) {
                         throw new ApiException(
@@ -472,6 +486,8 @@ public final class CrimsonAutorizeAPI extends ApiImplementor {
                     stats.put("invalidSession", String.valueOf(invalidSession));
                     stats.put("active", String.valueOf(extension.isActive()));
                     // Counts and names that show what was not tested.
+                    stats.put("safeMode", String.valueOf(extension.isSafeModeActive()));
+                    stats.put("modeSkips", String.valueOf(extension.getModeSkips()));
                     stats.put("hostSkips", String.valueOf(extension.getHostSkips()));
                     stats.put("droppedRequests", String.valueOf(extension.getDroppedRequests()));
                     stats.put("usersWithoutHost",

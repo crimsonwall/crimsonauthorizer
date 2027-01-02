@@ -1138,6 +1138,14 @@ public final class CrimsonAutorizePanel extends AbstractPanel {
             return;
         }
         List<String> warnings = new ArrayList<>();
+        if (extension.isSafeModeActive()) {
+            warnings.add(Constant.messages.getString("crimsonautorize.warning.safeMode"));
+        }
+        if (extension.getModeSkips() > 0) {
+            warnings.add(Constant.messages.getString(
+                    "crimsonautorize.warning.modeSkips",
+                    String.valueOf(extension.getModeSkips())));
+        }
         if (extension.isScopeMissing()) {
             warnings.add(Constant.messages.getString("crimsonautorize.warning.noScope"));
         }
